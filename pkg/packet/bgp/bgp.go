@@ -3450,6 +3450,26 @@ type EVPNRouteTypeInterface interface {
 	MarshalJSON() ([]byte, error)
 }
 
+// unknownEVPNNLRILen returns the length of an EVPN NLRI at the start of
+// data when its route type is not supported. RFC 7606 section 5.4: a
+// speaker MUST discard routes with unrecognized NLRI types of a typed
+// address family such as EVPN, instead of treating the attribute as
+// malformed. A length past the end is left to the normal decoder, which
+// reports it.
+func unknownEVPNNLRILen(family Family, data []byte) (int, bool) {
+	if family != RF_EVPN || len(data) < 2 {
+		return 0, false
+	}
+	if _, err := getEVPNRouteType(data[0]); err == nil {
+		return 0, false
+	}
+	n := 2 + int(data[1])
+	if n > len(data) {
+		return 0, false
+	}
+	return n, true
+}
+
 func getEVPNRouteType(t uint8) (EVPNRouteTypeInterface, error) {
 	switch t {
 	case EVPN_ROUTE_TYPE_ETHERNET_AUTO_DISCOVERY:
@@ -13744,6 +13764,10 @@ func (p *PathAttributeMpReachNLRI) DecodeFromBytes(data []byte, options ...*Mars
 			id = binary.BigEndian.Uint32(value[:addpathLen])
 			value = value[addpathLen:]
 		}
+		if n, ok := unknownEVPNNLRILen(family, value); ok {
+			value = value[n:]
+			continue
+		}
 		prefix, err := NLRIFromSlice(family, value, options...)
 		var unknown *unknownRouteTypeError
 		if errors.As(err, &unknown) {
@@ -13961,6 +13985,10 @@ func (p *PathAttributeMpUnreachNLRI) DecodeFromBytes(data []byte, options ...*Ma
 			}
 			id = binary.BigEndian.Uint32(value[:4])
 			value = value[4:]
+		}
+		if n, ok := unknownEVPNNLRILen(family, value); ok {
+			value = value[n:]
+			continue
 		}
 
 		prefix, err := NLRIFromSlice(family, value, options...)
