@@ -380,6 +380,10 @@ func (ocm *outgoingConnManager) run(ch chan<- outgoingConn, delay time.Duration)
 			fsm.lock.Unlock()
 			b, _ := open.Serialize()
 
+			// OpenSent before the OPEN goes out: an incoming connection
+			// that reaches OpenSent meanwhile must not stop this one
+			// after the peer got its OPEN.
+			ocm.state.Store(bgp.BGP_FSM_OPENSENT)
 			conn.SetWriteDeadline(time.Now().Add(time.Second))
 			if _, err := conn.Write(b); err != nil {
 				conn.Close()
@@ -1267,7 +1271,9 @@ func (h *fsmHandler) connectLoop(ctx context.Context, delay time.Duration) net.C
 func (h *fsmHandler) active(ctx context.Context) (bgp.FSMState, *fsmStateReason) {
 	fsm := h.fsm
 
-	if fsm.outgoingConnMgr == nil || fsm.outgoingConnMgr.ctx.Err() != nil {
+	// A connection that the last manager left in outgoingConnCh is taken
+	// below; a new manager would open another one to the peer.
+	if fsm.outgoingConnMgr == nil || (fsm.outgoingConnMgr.ctx.Err() != nil && len(fsm.outgoingConnCh) == 0) {
 		fsm.logger.Info("starting outgoing connection manager")
 		fsm.outgoingConnMgr = newOutGoingConnManager(ctx, fsm, firstConnectDelay())
 	}
@@ -1321,7 +1327,9 @@ func (h *fsmHandler) active(ctx context.Context) (bgp.FSMState, *fsmStateReason)
 				// needed. openconfirm() relies on this: an outgoing
 				// connection that it receives always collides with an
 				// incoming one.
-				fsm.outgoingConnMgr.stop(nil)
+				if fsm.outgoingConnMgr != nil {
+					fsm.outgoingConnMgr.stop(nil)
+				}
 
 				return bgp.BGP_FSM_OPENCONFIRM, newfsmStateReason(fsmOpenMsgReceived, nil, nil)
 			}
@@ -1966,20 +1974,32 @@ func (h *fsmHandler) openconfirm(ctx context.Context) (bgp.FSMState, *fsmStateRe
 	fsm := h.fsm
 	ticker := keepaliveTicker(fsm)
 
-	wg := &sync.WaitGroup{}
-	wg.Add(1)
-	reasonCh := make(chan fsmStateReason, 1)
-	recvChan := make(chan *fsmMsg, 1)
-	go h.recvMessage(ctx, fsm.conn, recvChan, reasonCh, wg)
-
-	defer func() {
+	// The recv goroutine reads fsm.conn; a collision can move it to the
+	// outgoing connection.
+	var wg *sync.WaitGroup
+	var reasonCh chan fsmStateReason
+	var recvChan chan *fsmMsg
+	startRecv := func() {
+		wg = &sync.WaitGroup{}
+		wg.Add(1)
+		reasonCh = make(chan fsmStateReason, 1)
+		recvChan = make(chan *fsmMsg, 1)
+		go h.recvMessage(ctx, fsm.conn, recvChan, reasonCh, wg)
+	}
+	stopRecv := func() {
+		if wg == nil {
+			return
+		}
 		// for to stop the recv goroutine
 		fsm.conn.SetReadDeadline(time.Now())
 		wg.Wait()
+		wg = nil
 		close(recvChan)
 		// reset the read deadline
 		fsm.conn.SetReadDeadline(time.Time{})
-	}()
+	}
+	startRecv()
+	defer stopRecv()
 
 	newHoldTimer := func() *time.Timer {
 		conf := fsm.pConf.ReadOnly()
@@ -2072,6 +2092,11 @@ func (h *fsmHandler) openconfirm(ctx context.Context) (bgp.FSMState, *fsmStateRe
 					body := m.Body.(*bgp.BGPNotification)
 					fsm.logRecvNotification(body)
 					fsm.conn.Close()
+					if fsm.outgoingConnPending() {
+						// For example Cease/Connection Collision Resolution:
+						// the peer keeps the outgoing connection.
+						return bgp.BGP_FSM_ACTIVE, newfsmStateReason(fsmNotificationRecv, body, nil)
+					}
 					return bgp.BGP_FSM_IDLE, newfsmStateReason(fsmNotificationRecv, body, nil)
 				}
 				// send notification ?
@@ -2088,6 +2113,14 @@ func (h *fsmHandler) openconfirm(ctx context.Context) (bgp.FSMState, *fsmStateRe
 			}
 		case err := <-reasonCh:
 			fsm.conn.Close()
+			if fsm.outgoingConnPending() {
+				// The peer closed this connection, for example to resolve
+				// a collision in favor of the outgoing connection, which
+				// already sent its OPEN. Wait for it in Active instead of
+				// holding the peer in Idle (RFC 4271 Section 6.8: the
+				// other connection is not affected).
+				return bgp.BGP_FSM_ACTIVE, &err
+			}
 			return bgp.BGP_FSM_IDLE, &err
 		case <-holdTimer.C:
 			m := bgp.NewBGPNotificationMessage(bgp.BGP_ERROR_HOLD_TIMER_EXPIRED, 0, nil)
@@ -2113,6 +2146,16 @@ func (h *fsmHandler) openconfirm(ctx context.Context) (bgp.FSMState, *fsmStateRe
 			}
 		}
 	}
+}
+
+// outgoingConnPending reports whether the outgoing connection sent its
+// OPEN and waits for the peer's, or has it already.
+func (fsm *fsm) outgoingConnPending() bool {
+	if len(fsm.outgoingConnCh) > 0 {
+		return true
+	}
+	ocm := fsm.outgoingConnMgr
+	return ocm != nil && ocm.ctx.Err() == nil && ocm.state.Load() == bgp.BGP_FSM_OPENSENT
 }
 
 func (h *fsmHandler) sendMessageloop(ctx context.Context, conn net.Conn, stateReasonCh chan<- fsmStateReason, wg *sync.WaitGroup) error {
