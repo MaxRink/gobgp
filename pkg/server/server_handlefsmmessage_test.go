@@ -27,9 +27,12 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/osrg/gobgp/v4/api"
+	"github.com/osrg/gobgp/v4/internal/pkg/gr"
 	"github.com/osrg/gobgp/v4/internal/pkg/table"
+	"github.com/osrg/gobgp/v4/pkg/apiutil"
 	"github.com/osrg/gobgp/v4/pkg/config/oc"
 	"github.com/osrg/gobgp/v4/pkg/packet/bgp"
+	"github.com/osrg/gobgp/v4/pkg/packet/bmp"
 )
 
 // TestHandleFSMMessage_PrefixLimitWarnedRace tests concurrent access to prefixLimitWarned map
@@ -98,13 +101,7 @@ func TestHandleFSMMessage_PrefixLimitWarnedRace(t *testing.T) {
 			p := peers[peerIdx]
 
 			for range 100 {
-				// Set to ESTABLISHED first
-				p.fsm.lock.Lock()
-				conf := p.fsm.pConf.ReadCopy()
-				conf.State.SessionState = "established"
-				conf.Timers.State.Uptime = time.Now().Add(-1 * time.Minute).Unix()
-				p.fsm.pConf.Update(&conf)
-				p.fsm.lock.Unlock()
+				passEstablished(t, s, p)
 
 				// Trigger PeerDown which resets prefixLimitWarned
 				msg := &fsmMsg{
@@ -1361,8 +1358,39 @@ func TestPropagateUpdateSerializesConcurrentLiveDeltas(t *testing.T) {
 	require.Equal(t, pathCount, sentPathCount)
 }
 
-// TestHandleFSMMessage_LLGREndChsRace tests concurrent append and reset of llgrEndChs slice
-func TestHandleFSMMessage_LLGREndChsRace(t *testing.T) {
+// passEstablished passes the Established state change of the session of p
+// to the server, as the FSM does before the session can end. handleFSMMessage
+// takes the old state from pConf. Supply an OPEN too, so concurrent API
+// readers can inspect the Established session.
+//
+// The peers of these tests are admin down, and the server clears the session
+// state of an admin down peer at the end of each state change. It is put
+// back, so that the next state change is handled as the end of the session.
+func passEstablished(t *testing.T, s *BgpServer, p *peer) {
+	t.Helper()
+	p.fsm.lock.Lock()
+	if p.fsm.recvOpen == nil {
+		p.fsm.recvOpen = grOpen(t)
+	}
+	p.fsm.lock.Unlock()
+	s.handleFSMMessage(p, &fsmMsg{
+		MsgType:     fsmMsgStateChange,
+		MsgData:     bgp.BGP_FSM_ESTABLISHED,
+		StateReason: newfsmStateReason(fsmOpenMsgNegotiated, nil, nil),
+		timestamp:   time.Now(),
+	})
+	p.fsm.lock.Lock()
+	conf := p.fsm.pConf.ReadCopy()
+	conf.State.SessionState = oc.SESSION_STATE_ESTABLISHED
+	p.fsm.pConf.Update(&conf)
+	p.fsm.lock.Unlock()
+}
+
+// TestHandleFSMMessage_GRStateRace tests concurrent access to the graceful
+// restart state and timers of the peers: sessions that end as a graceful
+// restart, the timers that are stopped, and the state that is read for the
+// API.
+func TestHandleFSMMessage_GRStateRace(t *testing.T) {
 	s := NewBgpServer()
 	go s.Serve()
 
@@ -1428,10 +1456,29 @@ func TestHandleFSMMessage_LLGREndChsRace(t *testing.T) {
 		require.NotNil(t, peers[i])
 	}
 
-	// Test concurrent append and reset of llgrEndChs
+	// The sessions negotiated graceful restart with a Restart Time of zero,
+	// so the timers start and expire while the test runs.
+	for _, p := range peers {
+		p.fsm.lock.Lock()
+		conf := p.fsm.pConf.ReadCopy()
+		conf.GracefulRestart.State.Enabled = true
+		conf.GracefulRestart.State.LongLivedEnabled = true
+		p.fsm.pConf.Update(&conf)
+		p.fsm.capMap = map[bgp.BGPCapabilityCode][]bgp.ParameterCapabilityInterface{
+			bgp.BGP_CAP_GRACEFUL_RESTART: {bgp.NewCapGracefulRestart(false, false, 0, []*bgp.CapGracefulRestartTuple{
+				bgp.NewCapGracefulRestartTuple(bgp.RF_IPv4_UC, true),
+			})},
+			bgp.BGP_CAP_LONG_LIVED_GRACEFUL_RESTART: {bgp.NewCapLongLivedGracefulRestart([]*bgp.CapLongLivedGracefulRestartTuple{
+				bgp.NewCapLongLivedGracefulRestartTuple(bgp.RF_IPv4_UC, true, 1),
+			})},
+		}
+		p.fsm.familyMap.Store(map[bgp.Family]bgp.BGPAddPathMode{bgp.RF_IPv4_UC: bgp.BGP_ADD_PATH_NONE})
+		p.fsm.lock.Unlock()
+	}
+
 	var wg sync.WaitGroup
 
-	// Goroutines that append to llgrEndChs (simulating LLGR timer start)
+	// Goroutines that end sessions as a graceful restart
 	for i := range numPeers / 2 {
 		wg.Add(1)
 		go func(peerIdx int) {
@@ -1439,38 +1486,30 @@ func TestHandleFSMMessage_LLGREndChsRace(t *testing.T) {
 			p := peers[peerIdx]
 
 			for range 50 {
-				// Set to ESTABLISHED first
-				p.fsm.lock.Lock()
-				conf := p.fsm.pConf.ReadCopy()
-				conf.State.SessionState = "established"
-				conf.Timers.State.Uptime = time.Now().Add(-1 * time.Minute).Unix()
-				conf.GracefulRestart.State.PeerRestarting = true
-				p.fsm.pConf.Update(&conf)
-				p.fsm.lock.Unlock()
-
-				// Trigger LLGR path which appends to llgrEndChs
-				msg := &fsmMsg{
+				// Establish the session, then end it as a graceful
+				// restart.
+				passEstablished(t, s, p)
+				s.handleFSMMessage(p, &fsmMsg{
 					MsgType:     fsmMsgStateChange,
 					MsgData:     bgp.BGP_FSM_IDLE,
-					StateReason: newfsmStateReason(fsmGracefulRestart, nil, nil),
+					StateReason: newfsmStateReason(fsmReadFailed, nil, nil),
 					timestamp:   time.Now(),
-				}
-				s.handleFSMMessage(p, msg)
+				})
 				time.Sleep(2 * time.Millisecond)
 			}
 		}(i)
 	}
 
-	// Goroutines that reset llgrEndChs (simulating stopPeerRestarting)
-	for i := numPeers / 2; i < numPeers; i++ {
+	// Goroutines that stop the timers and read the state of the same peers
+	for i := range numPeers / 2 {
 		wg.Add(1)
 		go func(peerIdx int) {
 			defer wg.Done()
 			p := peers[peerIdx]
 
 			for range 50 {
-				// Directly call stopPeerRestarting which resets llgrEndChs
-				p.stopPeerRestarting()
+				p.stopGRTimers()
+				_ = s.toConfig(p, false)
 				time.Sleep(2 * time.Millisecond)
 			}
 		}(i)
@@ -1747,15 +1786,9 @@ func TestHandleFSMMessage_PeerDownDropsQueuedOutgoing(t *testing.T) {
 	require.NoError(t, err)
 	require.NotNil(t, p)
 
-	// Pretend that the session was established and that it went down
-	// with messages still queued. handleFSMMessage takes the old state
-	// from pConf. Do not set fsm.state, or the FSM loop of the peer
-	// enters the established state without a connection.
-	p.fsm.lock.Lock()
-	conf := p.fsm.pConf.ReadCopy()
-	conf.State.SessionState = oc.SESSION_STATE_ESTABLISHED
-	p.fsm.pConf.Update(&conf)
-	p.fsm.lock.Unlock()
+	// The session was established and it goes down with messages still
+	// queued.
+	passEstablished(t, s, p)
 	for range 100 {
 		p.fsm.outgoingCh.In() <- &fsmOutgoingMsg{}
 	}
@@ -1932,7 +1965,7 @@ func TestHandleFSMMessage_WithGracefulRestart(t *testing.T) {
 	msg := &fsmMsg{
 		MsgType:     fsmMsgStateChange,
 		MsgData:     bgp.BGP_FSM_IDLE,
-		StateReason: newfsmStateReason(fsmGracefulRestart, nil, nil),
+		StateReason: newfsmStateReason(fsmReadFailed, nil, nil),
 		timestamp:   time.Now(),
 	}
 
@@ -2045,13 +2078,7 @@ func TestHandleFSMMessage_DynamicNeighborRace(t *testing.T) {
 
 			t.Logf("Peer %d is dynamic, triggering stopNeighbor", peerIdx)
 
-			// Set peer to ESTABLISHED first
-			p.fsm.lock.Lock()
-			conf := p.fsm.pConf.ReadCopy()
-			conf.State.SessionState = "established"
-			conf.Timers.State.Uptime = time.Now().Add(-1 * time.Minute).Unix()
-			p.fsm.pConf.Update(&conf)
-			p.fsm.lock.Unlock()
+			passEstablished(t, s, p)
 
 			// Send state change from ESTABLISHED to IDLE (non-graceful)
 			// This should trigger stopNeighbor which deletes from s.neighborMap
@@ -2314,13 +2341,7 @@ func TestHandleFSMMessage_PropagateUpdateRace(t *testing.T) {
 			defer wg.Done()
 			p := peers[peerIdx]
 
-			// Set to ESTABLISHED
-			p.fsm.lock.Lock()
-			conf := p.fsm.pConf.ReadCopy()
-			conf.State.SessionState = "established"
-			conf.Timers.State.Uptime = time.Now().Add(-1 * time.Minute).Unix()
-			p.fsm.pConf.Update(&conf)
-			p.fsm.lock.Unlock()
+			passEstablished(t, s, p)
 
 			// Trigger state change that calls propagateUpdate
 			msg := &fsmMsg{
@@ -2348,13 +2369,7 @@ func TestHandleFSMMessage_PropagateUpdateRace(t *testing.T) {
 				return
 			}
 
-			// Set to ESTABLISHED then trigger peer down (non-graceful)
-			p.fsm.lock.Lock()
-			conf := p.fsm.pConf.ReadCopy()
-			conf.State.SessionState = "established"
-			conf.Timers.State.Uptime = time.Now().Add(-1 * time.Minute).Unix()
-			p.fsm.pConf.Update(&conf)
-			p.fsm.lock.Unlock()
+			passEstablished(t, s, p)
 
 			// This will call stopNeighbor which deletes from neighborMap
 			// While other goroutines are iterating over it
@@ -2490,4 +2505,2219 @@ func TestHandleFSMMessage_ParallelDifferentPeers(t *testing.T) {
 		return nil
 	}, true)
 	require.NoError(t, err)
+}
+
+// grTestPeer sets up a peer whose session negotiated graceful restart with
+// the OPEN open from the peer, for ipv4-unicast and ipv6-unicast, with one
+// route in each family. Long-lived graceful restart is configured too, so it
+// is negotiated if open has the capability.
+func grTestPeer(t *testing.T, open *bgp.BGPMessage) (*BgpServer, *peer) {
+	t.Helper()
+	s := NewBgpServer()
+	go s.Serve()
+	require.NoError(t, s.StartBgp(context.Background(), &api.StartBgpRequest{
+		Global: &api.Global{Asn: 65000, RouterId: "1.1.1.1", ListenPort: -1},
+	}))
+
+	// Build the peer without its FSM goroutine, like the tests above.
+	peerAddr := netip.MustParseAddr("10.0.0.1")
+	p := newPeerandInfo(t, 65000, 65001, peerAddr.String(), s.globalRib)
+	require.NoError(t, s.mgmtOperation(func() error {
+		s.neighborMap[peerAddr] = p
+		return nil
+	}, true))
+	t.Cleanup(func() {
+		require.NoError(t, s.mgmtOperation(func() error {
+			if s.neighborMap[peerAddr] == p {
+				delete(s.neighborMap, peerAddr)
+			}
+			return nil
+		}, false))
+		p.stopGRTimers()
+		require.NoError(t, s.StopBgp(context.Background(), &api.StopBgpRequest{}))
+	})
+
+	m := NewMockConnection()
+	m.SetRemoteAddr(peerAddr.String())
+	t.Cleanup(func() { m.Close() })
+	p.fsm.conn = m
+
+	p.fsm.lock.Lock()
+	conf := p.fsm.pConf.ReadCopy()
+	conf.Config.LocalAs = 65000
+	conf.GracefulRestart.Config.Enabled = true
+	conf.GracefulRestart.Config.LongLivedEnabled = true
+	conf.AfiSafis = []oc.AfiSafi{
+		grAfiSafi(oc.AFI_SAFI_TYPE_IPV4_UNICAST, bgp.RF_IPv4_UC),
+		grAfiSafi(oc.AFI_SAFI_TYPE_IPV6_UNICAST, bgp.RF_IPv6_UC),
+	}
+	p.fsm.pConf.Update(&conf)
+	p.fsm.lock.Unlock()
+	p.adjRibIn = table.NewAdjRib(logger, []bgp.Family{bgp.RF_IPv4_UC, bgp.RF_IPv6_UC})
+
+	grEstablish(t, s, p, open)
+	grAddRoute(t, s, p, "10.10.10.0/24")
+	grAddRoute(t, s, p, "2001:db8:10::/64")
+	return s, p
+}
+
+// grAddRoute adds a route from the peer to its Adj-RIB-In, in the server
+// loop because the graceful restart timers change it there too.
+func grAddRoute(t *testing.T, s *BgpServer, p *peer, prefix string) {
+	t.Helper()
+	nlri, err := bgp.NewIPAddrPrefix(netip.MustParsePrefix(prefix))
+	require.NoError(t, err)
+	family := bgp.RF_IPv4_UC
+	if netip.MustParsePrefix(prefix).Addr().Is6() {
+		family = bgp.RF_IPv6_UC
+	}
+	attrs := []bgp.PathAttributeInterface{
+		bgp.NewPathAttributeOrigin(0),
+		bgp.NewPathAttributeAsPath([]bgp.AsPathParamInterface{bgp.NewAs4PathParam(2, []uint32{65001})}),
+	}
+	require.NoError(t, s.mgmtOperation(func() error {
+		p.adjRibIn.Update([]*table.Path{
+			table.NewPath(family, p.peerInfo.Load(), bgp.PathNLRI{NLRI: nlri}, false, attrs, time.Now(), false),
+		})
+		return nil
+	}, false))
+}
+
+// grEstablish establishes the session of p with the OPEN open from the peer.
+func grEstablish(t *testing.T, s *BgpServer, p *peer, open *bgp.BGPMessage) {
+	t.Helper()
+	p.fsm.recvOpen = open
+	reason := newfsmStateReason(fsmOpenMsgNegotiated, nil, nil)
+	p.fsm.stateChange(bgp.BGP_FSM_ESTABLISHED, reason)
+	s.handleFSMMessage(p, &fsmMsg{
+		MsgType:     fsmMsgStateChange,
+		MsgData:     bgp.BGP_FSM_ESTABLISHED,
+		StateReason: reason,
+		timestamp:   time.Now(),
+	})
+	p.fsm.state.Store(bgp.BGP_FSM_ESTABLISHED)
+}
+
+// grStateChange passes a state change of the session of p to the server.
+func grStateChange(t *testing.T, s *BgpServer, p *peer, next bgp.FSMState, reason *fsmStateReason) {
+	t.Helper()
+	p.fsm.stateChange(next, reason)
+	p.fsm.state.Store(next)
+	s.handleFSMMessage(p, &fsmMsg{
+		MsgType:     fsmMsgStateChange,
+		MsgData:     next,
+		StateReason: reason,
+		timestamp:   time.Now(),
+	})
+}
+
+// grDown ends the session of p as a graceful restart.
+func grDown(t *testing.T, s *BgpServer, p *peer) {
+	t.Helper()
+	grStateChange(t, s, p, bgp.BGP_FSM_IDLE, newfsmStateReason(fsmReadFailed, nil, nil))
+}
+
+func grEOR(s *BgpServer, p *peer, f bgp.Family) {
+	s.handleFSMMessage(p, &fsmMsg{MsgType: fsmMsgBGPMessage, MsgData: bgp.NewEndOfRib(f), timestamp: time.Now()})
+}
+
+// grCount returns the number of routes of family f from the peer.
+func grCount(s *BgpServer, p *peer, f bgp.Family) int {
+	n := 0
+	_ = s.mgmtOperation(func() error {
+		n = p.adjRibIn.Count([]bgp.Family{f})
+		return nil
+	}, false)
+	return n
+}
+
+// grStale returns the number of stale routes of family f from the peer.
+func grStale(s *BgpServer, p *peer, f bgp.Family) int {
+	n := 0
+	_ = s.mgmtOperation(func() error {
+		for _, path := range p.adjRibIn.PathList([]bgp.Family{f}, false) {
+			if path.IsStale() {
+				n++
+			}
+		}
+		return nil
+	}, false)
+	return n
+}
+
+// grBoth is a Graceful Restart Capability for ipv4 and ipv6 with the F bit,
+// and the given Restart Time.
+func grBoth(restartTime uint16) bgp.ParameterCapabilityInterface {
+	return bgp.NewCapGracefulRestart(false, false, restartTime, []*bgp.CapGracefulRestartTuple{
+		bgp.NewCapGracefulRestartTuple(bgp.RF_IPv4_UC, true),
+		bgp.NewCapGracefulRestartTuple(bgp.RF_IPv6_UC, true),
+	})
+}
+
+// grLLGRv4 is a Long-Lived Graceful Restart Capability for ipv4 with the F
+// bit and the given LLST.
+func grLLGRv4(llst uint32) bgp.ParameterCapabilityInterface {
+	return bgp.NewCapLongLivedGracefulRestart([]*bgp.CapLongLivedGracefulRestartTuple{
+		bgp.NewCapLongLivedGracefulRestartTuple(bgp.RF_IPv4_UC, true, llst),
+	})
+}
+
+// When the session ends as a graceful restart, the routes of the families in
+// the Graceful Restart Capability are kept as stale. The End-of-RIB marker of
+// a family removes the stale routes of that family only (RFC 4724 Section
+// 4.2), and the restart ends with the last marker.
+func TestHandleFSMMessage_EORDropsStalePerFamily(t *testing.T) {
+	s, p := grTestPeer(t, grOpen(t, grBoth(120)))
+	grDown(t, s, p)
+	require.True(t, p.grRestarting())
+	require.Equal(t, 1, grStale(s, p, bgp.RF_IPv4_UC))
+	require.Equal(t, 1, grStale(s, p, bgp.RF_IPv6_UC))
+
+	grEstablish(t, s, p, grOpen(t, grBoth(120)))
+	grEOR(s, p, bgp.RF_IPv4_UC)
+	assert.Equal(t, 0, grCount(s, p, bgp.RF_IPv4_UC))
+	assert.Equal(t, 1, grCount(s, p, bgp.RF_IPv6_UC))
+	assert.True(t, p.grRestarting())
+
+	grEOR(s, p, bgp.RF_IPv6_UC)
+	assert.Equal(t, 0, grCount(s, p, bgp.RF_IPv6_UC))
+	assert.False(t, p.grRestarting())
+}
+
+// When the session is established again after a graceful restart, the
+// stale routes of a family that the peer did not preserve are removed at
+// once (RFC 4724 Section 4.2). The restart is over when no stale routes are
+// kept.
+func TestHandleFSMMessage_ReestablishDropsNotPreservedStale(t *testing.T) {
+	gr := func(tuples ...*bgp.CapGracefulRestartTuple) bgp.ParameterCapabilityInterface {
+		return bgp.NewCapGracefulRestart(true, false, 120, tuples)
+	}
+	tests := []struct {
+		name           string
+		caps           []bgp.ParameterCapabilityInterface
+		wantV4, wantV6 int
+		wantRestarting bool
+	}{
+		{"both preserved", []bgp.ParameterCapabilityInterface{gr(
+			bgp.NewCapGracefulRestartTuple(bgp.RF_IPv4_UC, true),
+			bgp.NewCapGracefulRestartTuple(bgp.RF_IPv6_UC, true),
+		)}, 1, 1, true},
+		{"F bit clear for ipv4", []bgp.ParameterCapabilityInterface{gr(
+			bgp.NewCapGracefulRestartTuple(bgp.RF_IPv4_UC, false),
+			bgp.NewCapGracefulRestartTuple(bgp.RF_IPv6_UC, true),
+		)}, 0, 1, true},
+		{"ipv4 not in the capability", []bgp.ParameterCapabilityInterface{gr(
+			bgp.NewCapGracefulRestartTuple(bgp.RF_IPv6_UC, true),
+		)}, 0, 1, true},
+		{"F bit clear for both", []bgp.ParameterCapabilityInterface{gr(
+			bgp.NewCapGracefulRestartTuple(bgp.RF_IPv4_UC, false),
+			bgp.NewCapGracefulRestartTuple(bgp.RF_IPv6_UC, false),
+		)}, 0, 0, false},
+		{"no capability", nil, 0, 0, false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			s, p := grTestPeer(t, grOpen(t, grBoth(120)))
+			grDown(t, s, p)
+
+			grEstablish(t, s, p, grOpen(t, tt.caps...))
+
+			assert.Equal(t, tt.wantV4, grCount(s, p, bgp.RF_IPv4_UC))
+			assert.Equal(t, tt.wantV6, grCount(s, p, bgp.RF_IPv6_UC))
+			assert.Equal(t, tt.wantRestarting, p.grRestarting())
+		})
+	}
+}
+
+// grLLGRStarted sets up a peer whose ipv4 routes are in the long-lived stale
+// period: the session negotiated a Restart Time of zero and LLGR for ipv4
+// with the given LLST, and ended as a graceful restart. The ipv6 routes are
+// removed when the Restart Time expires.
+func grLLGRStarted(t *testing.T, llst uint32) (*BgpServer, *peer) {
+	t.Helper()
+	s, p := grTestPeer(t, grOpen(t, grBoth(0), grLLGRv4(llst)))
+	grDown(t, s, p)
+	require.Eventually(t, func() bool {
+		var phase gr.Phase
+		_ = s.mgmtOperation(func() error {
+			p.grMu.Lock()
+			phase = p.grHelper.Phase(bgp.RF_IPv4_UC)
+			p.grMu.Unlock()
+			return nil
+		}, false)
+		return phase == gr.LLGRStale
+	}, 5*time.Second, 10*time.Millisecond)
+	require.Equal(t, 1, grStale(s, p, bgp.RF_IPv4_UC))
+	var llgrStale bool
+	require.NoError(t, s.mgmtOperation(func() error {
+		llgrStale = p.adjRibIn.PathList([]bgp.Family{bgp.RF_IPv4_UC}, false)[0].IsLLGRStale()
+		return nil
+	}, false))
+	require.True(t, llgrStale)
+	require.Equal(t, 0, grCount(s, p, bgp.RF_IPv6_UC))
+	return s, p
+}
+
+// A family in the long-lived stale period stays in it when the session is
+// established again and the Long-Lived Graceful Restart Capability preserves
+// it, even if it is not in the Graceful Restart Capability. The End-of-RIB
+// marker of another family does not end it. Its own marker does.
+func TestHandleFSMMessage_ReestablishLongLivedStale(t *testing.T) {
+	s, p := grLLGRStarted(t, 3600)
+
+	grEstablish(t, s, p, grOpen(t,
+		bgp.NewCapGracefulRestart(true, false, 120, []*bgp.CapGracefulRestartTuple{
+			bgp.NewCapGracefulRestartTuple(bgp.RF_IPv6_UC, true),
+		}),
+		grLLGRv4(3600)))
+	assert.Equal(t, 1, grStale(s, p, bgp.RF_IPv4_UC))
+	assert.True(t, p.grRestarting())
+
+	grEOR(s, p, bgp.RF_IPv6_UC)
+	assert.Equal(t, 1, grStale(s, p, bgp.RF_IPv4_UC))
+	assert.True(t, p.grRestarting())
+
+	grEOR(s, p, bgp.RF_IPv4_UC)
+	assert.Equal(t, 0, grStale(s, p, bgp.RF_IPv4_UC))
+	assert.False(t, p.grRestarting())
+}
+
+// A family in the long-lived stale period is removed when the session is
+// established again without the Long-Lived Graceful Restart Capability
+// (RFC 9494 Section 4.2).
+func TestHandleFSMMessage_ReestablishDropsNotPreservedLongLivedStale(t *testing.T) {
+	s, p := grLLGRStarted(t, 3600)
+
+	grEstablish(t, s, p, grOpen(t, grBoth(120)))
+	assert.Equal(t, 0, grCount(s, p, bgp.RF_IPv4_UC))
+	assert.False(t, p.grRestarting())
+}
+
+// When the LLST expires after the session is established again, only the
+// stale routes are removed. The routes of the new session stay.
+func TestHandleFSMMessage_LLSTExpiryKeepsNewRoutes(t *testing.T) {
+	s, p := grLLGRStarted(t, 1)
+
+	grEstablish(t, s, p, grOpen(t, grBoth(120), grLLGRv4(1)))
+	grAddRoute(t, s, p, "10.10.20.0/24")
+	require.Equal(t, 2, grCount(s, p, bgp.RF_IPv4_UC))
+
+	require.Eventually(t, func() bool {
+		return grStale(s, p, bgp.RF_IPv4_UC) == 0
+	}, 5*time.Second, 10*time.Millisecond)
+	assert.Equal(t, 1, grCount(s, p, bgp.RF_IPv4_UC))
+}
+
+// A change to Idle during the Restart Time, for example when a connection of
+// the returning peer fails in OpenSent, does not end the restart.
+func TestHandleFSMMessage_IdleDuringRestartKeepsStale(t *testing.T) {
+	s, p := grTestPeer(t, grOpen(t, grBoth(120)))
+	grDown(t, s, p)
+
+	grStateChange(t, s, p, bgp.BGP_FSM_ACTIVE, newfsmStateReason(fsmIdleTimerExpired, nil, nil))
+	grStateChange(t, s, p, bgp.BGP_FSM_OPENSENT, newfsmStateReason(fsmNewConnection, nil, nil))
+	grStateChange(t, s, p, bgp.BGP_FSM_IDLE, newfsmStateReason(fsmReadFailed, nil, nil))
+
+	assert.True(t, p.grRestarting())
+	assert.Equal(t, 1, grStale(s, p, bgp.RF_IPv4_UC))
+	assert.Equal(t, 1, grStale(s, p, bgp.RF_IPv6_UC))
+}
+
+// When the peer is disabled during the Restart Time, the restart is given up
+// and the routes of the peer are removed.
+func TestHandleFSMMessage_DisableDuringRestart(t *testing.T) {
+	s, p := grTestPeer(t, grOpen(t, grBoth(120)))
+	grDown(t, s, p)
+
+	require.NoError(t, s.DisablePeer(context.Background(), &api.DisablePeerRequest{Address: "10.0.0.1"}))
+	assert.False(t, p.grRestarting())
+	assert.Equal(t, 0, grCount(s, p, bgp.RF_IPv4_UC))
+	assert.Equal(t, 0, grCount(s, p, bgp.RF_IPv6_UC))
+	p.grMu.Lock()
+	assert.Nil(t, p.grRestartTimer)
+	p.grMu.Unlock()
+}
+
+// A dynamic neighbor is deleted when its graceful restart ends with no
+// session: at the Restart Time without LLGR, or when the last LLST expires.
+func TestHandleFSMMessage_DynamicNeighborAfterRestart(t *testing.T) {
+	tests := []struct {
+		name string
+		open []bgp.ParameterCapabilityInterface
+	}{
+		{"Restart Time", []bgp.ParameterCapabilityInterface{grBoth(0)}},
+		{"LLST", []bgp.ParameterCapabilityInterface{grBoth(0), grLLGRv4(1)}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			s, p := grTestPeer(t, grOpen(t, tt.open...))
+			p.fsm.lock.Lock()
+			conf := p.fsm.pConf.ReadCopy()
+			conf.Config.NeighborAddress = netip.Addr{}
+			p.fsm.pConf.Update(&conf)
+			p.fsm.lock.Unlock()
+			require.True(t, p.isDynamicNeighbor())
+			// stopNeighbor() stops the FSM. The FSM of the test peer does
+			// not run, so give it only what stopping needs.
+			ctx, cancel := context.WithCancel(t.Context())
+			p.fsm.h = &fsmHandler{fsm: p.fsm, ctx: ctx, ctxCancel: cancel}
+
+			grDown(t, s, p)
+			require.Eventually(t, func() bool {
+				var found bool
+				_ = s.mgmtOperation(func() error {
+					found = s.neighborMap[netip.MustParseAddr("10.0.0.1")] == p
+					return nil
+				}, false)
+				return !found
+			}, 5*time.Second, 10*time.Millisecond)
+			assert.False(t, p.grRestarting())
+			assert.Equal(t, 0, grCount(s, p, bgp.RF_IPv4_UC))
+		})
+	}
+}
+
+// The initial dump of a route server client is built in the Established
+// handler, before the FSM stores the Established state. A secondary-route
+// client gets its routes and the End-of-RIB marker like any other client, and
+// nothing is sent to it by route propagation before it is established.
+func TestGetBestFromLocalSecondaryRouteBeforeEstablished(t *testing.T) {
+	for _, secondary := range []bool{false, true} {
+		t.Run(map[bool]string{false: "normal", true: "secondary"}[secondary], func(t *testing.T) {
+			ctx := context.Background()
+			s := NewBgpServer()
+			go s.Serve()
+			require.NoError(t, s.StartBgp(ctx, &api.StartBgpRequest{
+				Global: &api.Global{Asn: 65001, RouterId: "1.1.1.1", ListenPort: -1},
+			}))
+
+			newClient := func(address string, asn uint32, secondary bool) *peer {
+				p := newPeerandInfo(t, 65001, asn, address, s.rsRib)
+				p.fsm.lock.Lock()
+				conf := p.fsm.pConf.ReadCopy()
+				conf.RouteServer.Config.RouteServerClient = true
+				conf.RouteServer.Config.SecondaryRoute = secondary
+				conf.GracefulRestart.State.Enabled = true
+				p.fsm.pConf.Update(&conf)
+				p.fsm.lock.Unlock()
+				p.tableId = p.ID()
+				p.policy = s.policy
+				p.fsm.familyMap.Store(map[bgp.Family]bgp.BGPAddPathMode{bgp.RF_IPv4_UC: bgp.BGP_ADD_PATH_NONE})
+				return p
+			}
+			targetAddr := netip.MustParseAddr("10.0.0.1")
+			sourceAddr := netip.MustParseAddr("10.0.0.2")
+			target := newClient(targetAddr.String(), 65002, secondary)
+			// As in the Established handler: the state is stored after it.
+			target.fsm.state.Store(bgp.BGP_FSM_OPENCONFIRM)
+			source := newClient(sourceAddr.String(), 65003, false)
+			source.fsm.state.Store(bgp.BGP_FSM_ESTABLISHED)
+			require.NoError(t, s.policy.SetPolicyAssignment(source.TableID(), table.POLICY_DIRECTION_IMPORT, nil, table.ROUTE_TYPE_ACCEPT))
+			require.NoError(t, s.policy.SetPolicyAssignment(target.TableID(), table.POLICY_DIRECTION_EXPORT, nil, table.ROUTE_TYPE_ACCEPT))
+			require.NoError(t, s.mgmtOperation(func() error {
+				s.neighborMap[targetAddr] = target
+				s.neighborMap[sourceAddr] = source
+				return nil
+			}, true))
+			t.Cleanup(func() {
+				require.NoError(t, s.mgmtOperation(func() error {
+					delete(s.neighborMap, targetAddr)
+					delete(s.neighborMap, sourceAddr)
+					return nil
+				}, false))
+				cleanInfiniteChannel(target.fsm.outgoingCh)
+				cleanInfiniteChannel(source.fsm.outgoingCh)
+				require.NoError(t, s.StopBgp(ctx, &api.StopBgpRequest{}))
+			})
+
+			nlri, err := bgp.NewIPAddrPrefix(netip.MustParsePrefix("192.0.2.0/24"))
+			require.NoError(t, err)
+			nextHop, err := bgp.NewPathAttributeNextHop(source.peerInfo.Load().Address)
+			require.NoError(t, err)
+			attrs := []bgp.PathAttributeInterface{
+				bgp.NewPathAttributeOrigin(0),
+				bgp.NewPathAttributeAsPath([]bgp.AsPathParamInterface{bgp.NewAs4PathParam(2, []uint32{65003})}),
+				nextHop,
+			}
+			path := table.NewPath(bgp.RF_IPv4_UC, source.peerInfo.Load(), bgp.PathNLRI{NLRI: nlri}, false, attrs, time.Now(), false)
+			require.NoError(t, s.mgmtOperation(func() error {
+				s.propagateUpdate(source, []*table.Path{path})
+				return nil
+			}, true))
+			// Not established: nothing is sent by propagation.
+			assert.Equal(t, 0, target.fsm.outgoingCh.Len())
+
+			var got []*table.Path
+			require.NoError(t, s.mgmtOperation(func() error {
+				s.getBestFromLocalCallback(target, []bgp.Family{bgp.RF_IPv4_UC}, true, true, func(paths, _ []*table.Path) {
+					got = paths
+				})
+				return nil
+			}, true))
+			require.Len(t, got, 2)
+			assert.Equal(t, "192.0.2.0/24", got[0].GetNlri().String())
+			assert.False(t, got[0].IsEOR())
+			assert.True(t, got[1].IsEOR())
+		})
+	}
+}
+
+// localRestartPeer adds a peer that takes part in our own graceful restart,
+// like a peer of the configuration file when gobgpd is started with -r. The
+// peer has no FSM goroutine. It is configured for ipv4-unicast and
+// ipv6-unicast with graceful restart, and a deferral time of deferral.
+func localRestartPeer(t *testing.T, s *BgpServer, address string, deferral uint16) *peer {
+	t.Helper()
+	addr := netip.MustParseAddr(address)
+	p := newPeerandInfo(t, 65000, 65001, address, s.globalRib)
+	m := NewMockConnection()
+	m.SetRemoteAddr(address)
+	t.Cleanup(func() { m.Close() })
+	p.fsm.conn = m
+
+	p.fsm.lock.Lock()
+	conf := p.fsm.pConf.ReadCopy()
+	conf.Config.LocalAs = 65000
+	conf.GracefulRestart.Config.Enabled = true
+	conf.GracefulRestart.Config.DeferralTime = deferral
+	conf.GracefulRestart.State.LocalRestarting = true
+	conf.AfiSafis = []oc.AfiSafi{
+		grAfiSafi(oc.AFI_SAFI_TYPE_IPV4_UNICAST, bgp.RF_IPv4_UC),
+		grAfiSafi(oc.AFI_SAFI_TYPE_IPV6_UNICAST, bgp.RF_IPv6_UC),
+	}
+	p.fsm.pConf.Update(&conf)
+	p.fsm.lock.Unlock()
+	p.adjRibIn = table.NewAdjRib(s.logger, []bgp.Family{bgp.RF_IPv4_UC, bgp.RF_IPv6_UC})
+
+	require.NoError(t, s.mgmtOperation(func() error {
+		s.neighborMap[addr] = p
+		s.restartPeerAdded(p, &conf)
+		return nil
+	}, true))
+	t.Cleanup(func() {
+		require.NoError(t, s.mgmtOperation(func() error {
+			if s.neighborMap[addr] == p {
+				delete(s.neighborMap, addr)
+				s.restartEvent(func(r *gr.Restart) gr.RestartActions { return r.PeerRemoved(p.ID()) })
+			}
+			return nil
+		}, false))
+		cleanInfiniteChannel(p.fsm.outgoingCh)
+	})
+	return p
+}
+
+// localRestartServer starts a server for the tests of our own graceful
+// restart.
+func localRestartServer(t *testing.T) *BgpServer {
+	t.Helper()
+	s := NewBgpServer()
+	go s.Serve()
+	require.NoError(t, s.StartBgp(context.Background(), &api.StartBgpRequest{
+		Global: &api.Global{Asn: 65000, RouterId: "1.1.1.1", ListenPort: -1},
+	}))
+	t.Cleanup(func() {
+		require.NoError(t, s.StopBgp(context.Background(), &api.StopBgpRequest{}))
+	})
+	return s
+}
+
+// sentEORs returns the families whose End-of-RIB marker was queued for the
+// peer, and drains the queue.
+func sentEORs(p *peer) []bgp.Family {
+	var eors []bgp.Family
+	for {
+		select {
+		case o := <-p.fsm.outgoingCh.Out():
+			for _, path := range o.(*fsmOutgoingMsg).Paths {
+				if path != nil && path.IsEOR() {
+					eors = append(eors, path.GetFamily())
+				}
+			}
+		case <-time.After(50 * time.Millisecond):
+			return eors
+		}
+	}
+}
+
+func localRestarting(p *peer) bool {
+	return p.fsm.pConf.ReadOnly().GracefulRestart.State.LocalRestarting
+}
+
+// After gobgpd is started with -r, a family is advertised, with the
+// End-of-RIB marker, when the marker of the family is received from every
+// peer (RFC 4724 Section 4.1). The families are independent.
+func TestHandleFSMMessage_LocalRestart(t *testing.T) {
+	s := localRestartServer(t)
+	a := localRestartPeer(t, s, "10.0.0.1", 360)
+	b := localRestartPeer(t, s, "10.0.0.2", 360)
+	require.True(t, s.deferred(bgp.RF_IPv4_UC))
+	require.True(t, s.deferred(bgp.RF_IPv6_UC))
+
+	grEstablish(t, s, a, grOpen(t, grBoth(120)))
+	grEstablish(t, s, b, grOpen(t, grBoth(120)))
+	// Nothing is advertised while the families are deferred.
+	assert.Empty(t, sentEORs(a))
+	assert.Empty(t, sentEORs(b))
+
+	grEOR(s, a, bgp.RF_IPv4_UC)
+	assert.True(t, s.deferred(bgp.RF_IPv4_UC))
+	assert.Empty(t, sentEORs(a))
+	assert.Empty(t, sentEORs(b))
+
+	grEOR(s, b, bgp.RF_IPv4_UC)
+	assert.False(t, s.deferred(bgp.RF_IPv4_UC))
+	assert.True(t, s.deferred(bgp.RF_IPv6_UC))
+	assert.Equal(t, []bgp.Family{bgp.RF_IPv4_UC}, sentEORs(a))
+	assert.Equal(t, []bgp.Family{bgp.RF_IPv4_UC}, sentEORs(b))
+	assert.True(t, localRestarting(a))
+	assert.True(t, localRestarting(b))
+
+	grEOR(s, a, bgp.RF_IPv6_UC)
+	grEOR(s, b, bgp.RF_IPv6_UC)
+	assert.False(t, s.deferred(bgp.RF_IPv6_UC))
+	assert.Equal(t, []bgp.Family{bgp.RF_IPv6_UC}, sentEORs(a))
+	assert.Equal(t, []bgp.Family{bgp.RF_IPv6_UC}, sentEORs(b))
+	assert.False(t, localRestarting(a))
+	assert.False(t, localRestarting(b))
+	assert.False(t, s.restart.Restarting())
+}
+
+// A peer with the Restart State bit, and a peer without the Graceful Restart
+// Capability, are not waited for (RFC 4724 Section 4.1). They get the
+// advertisement when the family is released.
+func TestHandleFSMMessage_LocalRestartExcludedPeers(t *testing.T) {
+	restarted := bgp.NewCapGracefulRestart(true, false, 120, []*bgp.CapGracefulRestartTuple{
+		bgp.NewCapGracefulRestartTuple(bgp.RF_IPv4_UC, true),
+		bgp.NewCapGracefulRestartTuple(bgp.RF_IPv6_UC, true),
+	})
+	s := localRestartServer(t)
+	a := localRestartPeer(t, s, "10.0.0.1", 360)
+	b := localRestartPeer(t, s, "10.0.0.2", 360)
+	c := localRestartPeer(t, s, "10.0.0.3", 360)
+
+	grEstablish(t, s, b, grOpen(t, restarted))
+	grEstablish(t, s, c, grOpen(t))
+	assert.True(t, s.deferred(bgp.RF_IPv4_UC))
+	assert.Empty(t, sentEORs(b))
+	assert.Empty(t, sentEORs(c))
+
+	grEstablish(t, s, a, grOpen(t, grBoth(120)))
+	grEOR(s, a, bgp.RF_IPv4_UC)
+	assert.False(t, s.deferred(bgp.RF_IPv4_UC))
+	assert.True(t, s.deferred(bgp.RF_IPv6_UC))
+	assert.Equal(t, []bgp.Family{bgp.RF_IPv4_UC}, sentEORs(a))
+	assert.Equal(t, []bgp.Family{bgp.RF_IPv4_UC}, sentEORs(b))
+	// A peer without graceful restart gets no marker.
+	assert.Empty(t, sentEORs(c))
+}
+
+// A deferral timer releases the peer from the family. The family is
+// released when every peer is.
+func TestHandleFSMMessage_LocalRestartDeferralTimer(t *testing.T) {
+	s := localRestartServer(t)
+	a := localRestartPeer(t, s, "10.0.0.1", 1)
+	b := localRestartPeer(t, s, "10.0.0.2", 360)
+	grEstablish(t, s, a, grOpen(t, grBoth(120)))
+	grEstablish(t, s, b, grOpen(t, grBoth(120)))
+
+	// The timers of a expire, but b is waited for.
+	require.Eventually(t, func() bool {
+		s.restartMu.Lock()
+		defer s.restartMu.Unlock()
+		_, ok := s.restartTimers[gr.DeferralTimer{Peer: a.ID(), Family: bgp.RF_IPv4_UC}]
+		return !ok
+	}, 3*time.Second, 50*time.Millisecond)
+	assert.True(t, s.deferred(bgp.RF_IPv4_UC))
+	grEOR(s, b, bgp.RF_IPv4_UC)
+	assert.False(t, s.deferred(bgp.RF_IPv4_UC))
+	assert.Equal(t, []bgp.Family{bgp.RF_IPv4_UC}, sentEORs(a))
+	assert.Equal(t, []bgp.Family{bgp.RF_IPv4_UC}, sentEORs(b))
+}
+
+// A peer whose session ends is not waited for any more.
+func TestHandleFSMMessage_LocalRestartPeerDown(t *testing.T) {
+	s := localRestartServer(t)
+	a := localRestartPeer(t, s, "10.0.0.1", 360)
+	b := localRestartPeer(t, s, "10.0.0.2", 360)
+	grEstablish(t, s, a, grOpen(t, grBoth(120)))
+	grEstablish(t, s, b, grOpen(t, grBoth(120)))
+	grEOR(s, a, bgp.RF_IPv4_UC)
+	grEOR(s, a, bgp.RF_IPv6_UC)
+	require.True(t, s.deferred(bgp.RF_IPv4_UC))
+
+	grStateChange(t, s, b, bgp.BGP_FSM_IDLE, newfsmStateReason(fsmReadFailed, nil, nil))
+	assert.False(t, s.deferred(bgp.RF_IPv4_UC))
+	assert.False(t, s.deferred(bgp.RF_IPv6_UC))
+	assert.ElementsMatch(t, []bgp.Family{bgp.RF_IPv4_UC, bgp.RF_IPv6_UC}, sentEORs(a))
+	assert.False(t, localRestarting(a))
+}
+
+// queuedPaths returns the paths queued for the peer, without the End-of-RIB
+// markers, and drains the queue.
+func queuedPaths(p *peer) []*table.Path {
+	var paths []*table.Path
+	for {
+		select {
+		case o := <-p.fsm.outgoingCh.Out():
+			for _, path := range o.(*fsmOutgoingMsg).Paths {
+				if path != nil && !path.IsEOR() {
+					paths = append(paths, path)
+				}
+			}
+		case <-time.After(50 * time.Millisecond):
+			return paths
+		}
+	}
+}
+
+func sentPathsLen(p *peer) int {
+	n := 0
+	p.sentPaths.Range(func(_, _ any) bool {
+		n++
+		return true
+	})
+	return n
+}
+
+// The release of a family runs on the goroutine of the peer whose event
+// released it. Another peer can go down at the same time. When its PeerDown
+// has stored the down state and reset the advertised routes, nothing is
+// sent to it and nothing is recorded as sent, so its next session starts
+// with nothing recorded.
+func TestHandleFSMMessage_LocalRestartReleasedAfterPeerDown(t *testing.T) {
+	s := localRestartServer(t)
+	a := localRestartPeer(t, s, "10.0.0.1", 360)
+	b := localRestartPeer(t, s, "10.0.0.2", 360)
+	c := localRestartPeer(t, s, "10.0.0.3", 360)
+	grEstablish(t, s, a, grOpen(t, grBoth(120)))
+	// b and c have no Graceful Restart Capability, so they are not waited
+	// for, and they get the routes when a releases the family.
+	grEstablish(t, s, b, grOpen(t))
+	grEstablish(t, s, c, grOpen(t))
+
+	nlri, err := bgp.NewIPAddrPrefix(netip.MustParsePrefix("192.0.2.0/24"))
+	require.NoError(t, err)
+	nh, err := bgp.NewPathAttributeNextHop(netip.MustParseAddr("192.0.2.254"))
+	require.NoError(t, err)
+	attrs := []bgp.PathAttributeInterface{
+		bgp.NewPathAttributeOrigin(0),
+		bgp.NewPathAttributeAsPath(nil),
+		nh,
+	}
+	path := table.NewPath(bgp.RF_IPv4_UC, nil, bgp.PathNLRI{NLRI: nlri}, false, attrs, time.Now(), false)
+	require.NoError(t, s.mgmtOperation(func() error {
+		s.propagateUpdate(nil, []*table.Path{path})
+		return nil
+	}, true))
+	require.True(t, s.deferred(bgp.RF_IPv4_UC))
+	require.Empty(t, queuedPaths(b))
+	require.Empty(t, queuedPaths(c))
+
+	// The PeerDown of b has stored the down state and reset the advertised
+	// routes, but has not run its other steps yet.
+	b.fsm.state.Store(bgp.BGP_FSM_IDLE)
+	s.resetAdvertisedRoutes(b)
+
+	grEOR(s, a, bgp.RF_IPv4_UC)
+	require.False(t, s.deferred(bgp.RF_IPv4_UC))
+
+	got := queuedPaths(c)
+	require.Len(t, got, 1)
+	assert.Equal(t, "192.0.2.0/24", got[0].GetNlri().String())
+	assert.Equal(t, 1, sentPathsLen(c))
+
+	assert.Empty(t, queuedPaths(b))
+	assert.Equal(t, 0, sentPathsLen(b))
+	assert.Equal(t, 0, b.advertisedRoutes([]bgp.Family{bgp.RF_IPv4_UC}))
+}
+
+// The server decides from the reason of the session end and the negotiated
+// state whether the session ends as a graceful restart. The peer event
+// reports a graceful restart to the API, and BMP gets the real reason.
+func TestHandleFSMMessage_GracefulSessionEnd(t *testing.T) {
+	notification := bgp.NewBGPNotificationMessage(bgp.BGP_ERROR_UPDATE_MESSAGE_ERROR, bgp.BGP_ERROR_SUB_MALFORMED_ATTRIBUTE_LIST, nil)
+	hardReset := bgp.NewBGPNotificationMessage(bgp.BGP_ERROR_CEASE, bgp.BGP_ERROR_SUB_HARD_RESET, nil)
+	holdTimer := bgp.NewBGPNotificationMessage(bgp.BGP_ERROR_HOLD_TIMER_EXPIRED, 0, nil)
+	tests := []struct {
+		name         string
+		reason       *fsmStateReason
+		notification bool
+		graceful     bool
+		wantAPI      api.PeerState_DisconnectReason
+		wantBMP      uint8
+	}{
+		{
+			"read failed", newfsmStateReason(fsmReadFailed, nil, nil), false, true,
+			api.PeerState_DISCONNECT_REASON_GRACEFUL_RESTART, bmp.BMP_PEER_DOWN_REASON_REMOTE_NO_NOTIFICATION,
+		},
+		{
+			"write failed", newfsmStateReason(fsmWriteFailed, nil, nil), false, true,
+			api.PeerState_DISCONNECT_REASON_GRACEFUL_RESTART, bmp.BMP_PEER_DOWN_REASON_REMOTE_NO_NOTIFICATION,
+		},
+		{
+			"hold timer expired", newfsmStateReason(fsmHoldTimerExpired, notificationBody(holdTimer), nil), false, true,
+			api.PeerState_DISCONNECT_REASON_GRACEFUL_RESTART, bmp.BMP_PEER_DOWN_REASON_LOCAL_BGP_NOTIFICATION,
+		},
+		{
+			"notification received without N", newfsmStateReason(fsmNotificationRecv, notificationBody(notification), nil), false, false,
+			api.PeerState_DISCONNECT_REASON_NOTIFICATION_RECEIVED, bmp.BMP_PEER_DOWN_REASON_REMOTE_BGP_NOTIFICATION,
+		},
+		{
+			"notification received with N", newfsmStateReason(fsmNotificationRecv, notificationBody(notification), nil), true, true,
+			api.PeerState_DISCONNECT_REASON_GRACEFUL_RESTART, bmp.BMP_PEER_DOWN_REASON_REMOTE_BGP_NOTIFICATION,
+		},
+		{
+			"hard reset received with N", newfsmStateReason(fsmHardReset, notificationBody(hardReset), nil), true, false,
+			api.PeerState_DISCONNECT_REASON_HARD_RESET, bmp.BMP_PEER_DOWN_REASON_REMOTE_BGP_NOTIFICATION,
+		},
+		{
+			"admin down", newfsmStateReason(fsmAdminDown, nil, nil), true, false,
+			api.PeerState_DISCONNECT_REASON_ADMIN_DOWN, bmp.BMP_PEER_DOWN_REASON_LOCAL_NO_NOTIFICATION,
+		},
+		{
+			"new connection", newfsmStateReason(fsmNewConnection, nil, nil), false, true,
+			api.PeerState_DISCONNECT_REASON_GRACEFUL_RESTART, bmp.BMP_PEER_DOWN_REASON_LOCAL_NO_NOTIFICATION,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			s, p := grTestPeer(t, grOpen(t, grBoth(120)))
+			p.fsm.lock.Lock()
+			conf := p.fsm.pConf.ReadCopy()
+			require.True(t, conf.GracefulRestart.State.Enabled)
+			conf.GracefulRestart.State.NotificationEnabled = tt.notification
+			p.fsm.pConf.Update(&conf)
+			p.fsm.lock.Unlock()
+
+			// After a new connection, the FSM goes to Active to take it.
+			next := bgp.BGP_FSM_IDLE
+			if tt.reason.Type == fsmNewConnection {
+				next = bgp.BGP_FSM_ACTIVE
+			}
+			grStateChange(t, s, p, next, tt.reason)
+
+			assert.Equal(t, tt.graceful, p.grRestarting())
+			p.grMu.Lock()
+			restartTimer := p.grRestartTimer != nil
+			p.grMu.Unlock()
+			assert.Equal(t, tt.graceful, restartTimer)
+			if tt.graceful {
+				assert.Equal(t, 1, grStale(s, p, bgp.RF_IPv4_UC))
+			} else {
+				assert.Equal(t, 0, grCount(s, p, bgp.RF_IPv4_UC))
+			}
+
+			e := newWatchEventPeer(p, &fsmMsg{StateReason: tt.reason}, next, bgp.BGP_FSM_ESTABLISHED, apiutil.PEER_EVENT_STATE)
+			assert.Equal(t, tt.graceful, e.Graceful)
+			reason, message := convertFSMStateReasonToAPI(e.StateReason, e.Graceful)
+			assert.Equal(t, tt.wantAPI, reason)
+			if tt.graceful {
+				assert.Equal(t, "graceful-restart", message)
+			}
+
+			m := bmpPeerDown(e, bmp.BMP_PEER_TYPE_GLOBAL, false, 0)
+			body := m.Body.(*bmp.BMPPeerDownNotification)
+			assert.Equal(t, tt.wantBMP, body.Reason)
+			if n := tt.reason.notificationMessage(); n != nil {
+				assert.Equal(t, n, body.BGPNotification)
+			}
+			if tt.reason.Type == fsmNewConnection {
+				// FSM Event 17, TcpConnectionConfirmed.
+				assert.Equal(t, []byte{0, 17}, body.Data)
+			}
+		})
+	}
+}
+
+// A family that is only in the Long-Lived Graceful Restart Capability has a
+// Restart Time of zero (RFC 9494 Section 4.2). Its routes get LLGR_STALE and
+// its LLST timer starts when the session ends. A family in the Graceful
+// Restart Capability waits for the Restart Time.
+func TestHandleFSMMessage_LLGROnlyFamily(t *testing.T) {
+	s, p := grTestPeer(t, grOpen(t,
+		bgp.NewCapGracefulRestart(false, false, 120, []*bgp.CapGracefulRestartTuple{
+			bgp.NewCapGracefulRestartTuple(bgp.RF_IPv6_UC, true),
+		}),
+		grLLGRv4(3600)))
+	grDown(t, s, p)
+
+	assert.Equal(t, 1, grStale(s, p, bgp.RF_IPv4_UC))
+	assert.Equal(t, 1, grStale(s, p, bgp.RF_IPv6_UC))
+	var v4LLGRStale, v6LLGRStale bool
+	require.NoError(t, s.mgmtOperation(func() error {
+		v4LLGRStale = p.adjRibIn.PathList([]bgp.Family{bgp.RF_IPv4_UC}, false)[0].IsLLGRStale()
+		v6LLGRStale = p.adjRibIn.PathList([]bgp.Family{bgp.RF_IPv6_UC}, false)[0].IsLLGRStale()
+		return nil
+	}, false))
+	assert.True(t, v4LLGRStale)
+	assert.False(t, v6LLGRStale)
+
+	p.grMu.Lock()
+	_, llgrTimer := p.grLLGRTimers[bgp.RF_IPv4_UC]
+	restartTimer := p.grRestartTimer != nil
+	p.grMu.Unlock()
+	assert.True(t, llgrTimer)
+	assert.True(t, restartTimer)
+}
+
+func TestHandleFSMMessage_InitialUpdateBeforeFSMStore(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		localRestart bool
+		policyChange bool
+	}{
+		{"plain_withdrawal", false, false},
+		{"plain_policy_change", false, true},
+		{"local_restart_withdrawal", true, false},
+		{"local_restart_policy_change", true, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := localRestartServer(t)
+			var target *peer
+			if tc.localRestart {
+				target = localRestartPeer(t, s, "10.0.0.1", 360)
+			} else {
+				target = initialUpdatePeer(t, s, "10.0.0.1")
+			}
+			receiver := newPeerandInfo(t, 65001, 65000, "10.0.0.254", s.globalRib)
+			t.Cleanup(func() { cleanInfiniteChannel(receiver.fsm.outgoingCh) })
+			remoteInfo := *receiver.peerInfo.Load()
+			remoteInfo.LocalAddress = netip.MustParseAddr("198.51.100.1")
+			receiver.peerInfo.Store(&remoteInfo)
+
+			nlri, err := bgp.NewIPAddrPrefix(netip.MustParsePrefix("203.0.113.0/24"))
+			require.NoError(t, err)
+			nh, err := bgp.NewPathAttributeNextHop(netip.MustParseAddr("192.0.2.254"))
+			require.NoError(t, err)
+			path := table.NewPath(bgp.RF_IPv4_UC, nil, bgp.PathNLRI{NLRI: nlri}, false, []bgp.PathAttributeInterface{bgp.NewPathAttributeOrigin(0), nh}, time.Now(), false)
+			require.NoError(t, s.mgmtOperation(func() error { s.propagateUpdate(nil, []*table.Path{path}); return nil }, true))
+
+			sawRoute := false
+			deliver := func() {
+				for target.fsm.outgoingCh.Len() > 0 {
+					outgoing := (<-target.fsm.outgoingCh.Out()).(*fsmOutgoingMsg)
+					for _, update := range table.CreateUpdateMsgFromPaths(outgoing.Paths) {
+						wire, err := update.Serialize()
+						require.NoError(t, err)
+						received, err := bgp.ParseBGPMessage(wire)
+						require.NoError(t, err)
+						receiver.handleUpdate(&fsmMsg{MsgType: fsmMsgBGPMessage, MsgData: received, timestamp: time.Now()}, nil)
+						sawRoute = sawRoute || receiver.adjRibIn.Accepted([]bgp.Family{bgp.RF_IPv4_UC}) > 0
+					}
+				}
+			}
+			// In the local-restart cases, the remote R-bit releases the wait.
+			target.fsm.state.Store(bgp.BGP_FSM_OPENCONFIRM)
+			target.fsm.recvOpen = grOpen(t, bgp.NewCapGracefulRestart(true, false, 120, nil))
+			reason := newfsmStateReason(fsmOpenMsgNegotiated, nil, nil)
+			target.fsm.stateChange(bgp.BGP_FSM_ESTABLISHED, reason)
+			s.handleFSMMessage(target, &fsmMsg{MsgType: fsmMsgStateChange, MsgData: bgp.BGP_FSM_ESTABLISHED, StateReason: reason})
+
+			// Pause the FSM at its callback return, before its state.Store. Another
+			// peer's UPDATE processing is allowed to run at this exact boundary.
+			require.NoError(t, s.mgmtOperation(func() error {
+				if tc.policyChange {
+					if err := target.policy.SetPolicyAssignment(target.exportPolicyID, table.POLICY_DIRECTION_EXPORT, nil, table.ROUTE_TYPE_REJECT); err != nil {
+						return err
+					}
+					s.softResetOutPeer(target, bgp.RF_IPv4_UC, false)
+				} else {
+					s.propagateUpdate(nil, []*table.Path{path.Clone(true)})
+				}
+				return nil
+			}, true))
+			target.fsm.state.Store(bgp.BGP_FSM_ESTABLISHED)
+			deliver()
+			require.True(t, sawRoute, "initial dump must actually advertise the route")
+			expectedLocal := 0
+			if tc.policyChange {
+				expectedLocal = 1
+			}
+			require.Len(t, s.globalRib.GetBestPathList(table.GLOBAL_RIB_NAME, 0, []bgp.Family{bgp.RF_IPv4_UC}), expectedLocal)
+			require.Zero(t, receiver.adjRibIn.Accepted([]bgp.Family{bgp.RF_IPv4_UC}), "remote Adj-RIB-In retained a withdrawn route after the initial dump")
+		})
+	}
+}
+
+func initialUpdatePeer(t *testing.T, s *BgpServer, address string) *peer {
+	t.Helper()
+	p := newPeerandInfo(t, 65000, 65001, address, s.globalRib)
+	conn := NewMockConnection()
+	conn.SetRemoteAddr(address)
+	p.fsm.conn = conn
+	addr := netip.MustParseAddr(address)
+	require.NoError(t, s.mgmtOperation(func() error {
+		s.neighborMap[addr] = p
+		return nil
+	}, true))
+	t.Cleanup(func() {
+		require.NoError(t, s.mgmtOperation(func() error {
+			delete(s.neighborMap, addr)
+			return nil
+		}, false))
+		conn.Close()
+		cleanInfiniteChannel(p.fsm.outgoingCh)
+	})
+	return p
+}
+
+// When the new best path of a destination cannot be sent to a peer,
+// filterpath withdraws the old best path. A peer attached to a VRF has got the
+// old path converted to its unicast family, so the withdrawal has to be in
+// that family too, and has to clear the entry in sentPaths.
+func TestVRFPeerWithdrawsOldPath(t *testing.T) {
+	const rejectedCommunity = uint32(65000)<<16 | 1
+
+	tests := []struct {
+		name   string
+		peerAS uint32
+		// The new best path. Its LOCAL_PREF makes it win over the old one.
+		asPath    []uint32
+		community uint32
+		policy    bool
+	}{
+		{
+			name:   "as loop",
+			peerAS: 65002,
+			asPath: []uint32{65002, 65010},
+		},
+		{
+			name:      "no-export",
+			peerAS:    65002,
+			asPath:    []uint32{65010},
+			community: uint32(bgp.COMMUNITY_NO_EXPORT),
+		},
+		{
+			// The new best path comes from an iBGP peer and is not sent to
+			// the iBGP peer. The old one is local.
+			name:   "ibgp",
+			peerAS: 65001,
+			asPath: []uint32{65010},
+		},
+		{
+			name:      "export policy",
+			peerAS:    65002,
+			asPath:    []uint32{65010},
+			community: rejectedCommunity,
+			policy:    true,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx := context.Background()
+			s := NewBgpServer()
+			go s.Serve()
+			require.NoError(t, s.StartBgp(ctx, &api.StartBgpRequest{
+				Global: &api.Global{Asn: 65001, RouterId: "1.1.1.1", ListenPort: -1},
+			}))
+			addVrf(t, s, "vrf1", "65001:100", []string{"65001:100"}, []string{"65001:100"}, 1)
+
+			peerAddr := netip.MustParseAddr("10.0.0.1")
+			p := newPeerandInfo(t, 65001, tt.peerAS, peerAddr.String(), s.globalRib)
+			p.policy = s.policy
+			p.fsm.state.Store(bgp.BGP_FSM_ESTABLISHED)
+			p.fsm.familyMap.Store(map[bgp.Family]bgp.BGPAddPathMode{bgp.RF_IPv4_UC: bgp.BGP_ADD_PATH_NONE})
+			p.fsm.lock.Lock()
+			conf := p.fsm.pConf.ReadCopy()
+			conf.Config.Vrf = "vrf1"
+			conf.State.Vrf = "vrf1"
+			p.fsm.pConf.Update(&conf)
+			p.fsm.lock.Unlock()
+			require.NoError(t, s.mgmtOperation(func() error {
+				s.neighborMap[peerAddr] = p
+				return nil
+			}, true))
+			t.Cleanup(func() {
+				require.NoError(t, s.mgmtOperation(func() error {
+					delete(s.neighborMap, peerAddr)
+					return nil
+				}, false))
+				cleanInfiniteChannel(p.fsm.outgoingCh)
+				require.NoError(t, s.StopBgp(ctx, &api.StopBgpRequest{}))
+			})
+
+			if tt.policy {
+				reject := &api.Policy{
+					Name: "reject",
+					Statements: []*api.Statement{{
+						Name: "reject",
+						Conditions: &api.Conditions{
+							CommunitySet: &api.MatchSet{Name: "reject", Type: api.MatchSet_TYPE_ANY},
+						},
+						Actions: &api.Actions{RouteAction: api.RouteAction_ROUTE_ACTION_REJECT},
+					}},
+				}
+				require.NoError(t, s.AddDefinedSet(ctx, &api.AddDefinedSetRequest{DefinedSet: &api.DefinedSet{
+					DefinedType: api.DefinedType_DEFINED_TYPE_COMMUNITY,
+					Name:        "reject",
+					List:        []string{"65000:1"},
+				}}))
+				require.NoError(t, s.AddPolicy(ctx, &api.AddPolicyRequest{Policy: reject}))
+				require.NoError(t, s.SetPolicyAssignment(ctx, &api.SetPolicyAssignmentRequest{
+					Assignment: &api.PolicyAssignment{
+						Name:          table.GLOBAL_RIB_NAME,
+						Direction:     api.PolicyDirection_POLICY_DIRECTION_EXPORT,
+						Policies:      []*api.Policy{reject},
+						DefaultAction: api.RouteAction_ROUTE_ACTION_ACCEPT,
+					},
+				}))
+			}
+
+			makeVPNPath := func(source *table.PeerInfo, asPath []uint32, localPref, community uint32) *table.Path {
+				t.Helper()
+				rd, rt, err := parseRDRT("65001:100")
+				require.NoError(t, err)
+				nlri, err := bgp.NewLabeledVPNIPAddrPrefix(netip.MustParsePrefix("192.0.2.0/24"), *bgp.NewMPLSLabelStack(100), rd)
+				require.NoError(t, err)
+				nh, err := bgp.NewPathAttributeNextHop(netip.MustParseAddr("192.0.2.254"))
+				require.NoError(t, err)
+				attrs := []bgp.PathAttributeInterface{
+					bgp.NewPathAttributeOrigin(0),
+					bgp.NewPathAttributeAsPath([]bgp.AsPathParamInterface{bgp.NewAs4PathParam(2, asPath)}),
+					nh,
+					bgp.NewPathAttributeExtendedCommunities([]bgp.ExtendedCommunityInterface{rt}),
+				}
+				if localPref != 0 {
+					attrs = append(attrs, bgp.NewPathAttributeLocalPref(localPref))
+				}
+				if community != 0 {
+					attrs = append(attrs, bgp.NewPathAttributeCommunities([]uint32{community}))
+				}
+				return table.NewPath(bgp.RF_IPv4_VPN, source, bgp.PathNLRI{NLRI: nlri}, false, attrs, time.Now(), false)
+			}
+			recv := func() []*table.Path {
+				t.Helper()
+				select {
+				case o := <-p.fsm.outgoingCh.Out():
+					return o.(*fsmOutgoingMsg).Paths
+				case <-time.After(time.Second):
+					t.Fatal("timed out waiting for outbound paths")
+					return nil
+				}
+			}
+
+			// The old best path: local, sent to the peer as IPv4 unicast.
+			s.propagateUpdate(nil, []*table.Path{makeVPNPath(nil, []uint32{65010}, 0, 0)})
+			sent := recv()
+			require.Len(t, sent, 1)
+			require.False(t, sent[0].IsWithdraw)
+			require.Equal(t, bgp.RF_IPv4_UC, sent[0].GetFamily())
+
+			// The new best path from an iBGP peer, which cannot be sent.
+			ibgp := newPeerandInfo(t, 65001, 65001, "10.0.0.2", s.globalRib).peerInfo.Load()
+			s.propagateUpdate(nil, []*table.Path{makeVPNPath(ibgp, tt.asPath, 200, tt.community)})
+			sent = recv()
+			require.Len(t, sent, 1)
+			require.True(t, sent[0].IsWithdraw)
+			require.Equal(t, bgp.RF_IPv4_UC, sent[0].GetFamily())
+			require.Equal(t, "192.0.2.0/24", sent[0].GetPrefix())
+
+			n := 0
+			p.sentPaths.Range(func(_, _ any) bool {
+				n++
+				return true
+			})
+			require.Zero(t, n, "the withdrawal clears the entry in sentPaths")
+		})
+	}
+}
+
+// newRTCTestPeer returns an established iBGP peer of AS 65001 with the RTC
+// family, registered in the neighbor map of s. A route reflector client if
+// client is set.
+func newRTCTestPeer(t *testing.T, s *BgpServer, address string, client bool) *peer {
+	t.Helper()
+	addr := netip.MustParseAddr(address)
+	nConf := &oc.Neighbor{
+		Config: oc.NeighborConfig{PeerAs: 65001, NeighborAddress: addr},
+		State:  oc.NeighborState{PeerAs: 65001, NeighborAddress: addr, RemoteRouterId: addr},
+	}
+	nConf.RouteReflector.Config.RouteReflectorClient = client
+	gConf := &oc.Global{Config: oc.GlobalConfig{As: 65001, RouterId: netip.MustParseAddr("1.1.1.1")}}
+	require.NoError(t, oc.SetDefaultNeighborConfigValues(nConf, nil, gConf))
+	p := newPeer(gConf, nConf, bgp.BGP_FSM_IDLE, s.globalRib, s.policy, nil, logger)
+	p.fsm.familyMap.Store(map[bgp.Family]bgp.BGPAddPathMode{bgp.RF_RTC_UC: bgp.BGP_ADD_PATH_NONE})
+	localAddr := netip.MustParseAddr("1.1.1.1")
+	p.peerInfo.Store(table.NewPeerInfo(gConf, nConf, 65001, 65001, addr, localAddr, addr, localAddr))
+	p.fsm.state.Store(bgp.BGP_FSM_ESTABLISHED)
+	require.NoError(t, s.mgmtOperation(func() error {
+		s.neighborMap[addr] = p
+		return nil
+	}, true))
+	t.Cleanup(func() {
+		require.NoError(t, s.mgmtOperation(func() error {
+			delete(s.neighborMap, addr)
+			return nil
+		}, false))
+		cleanInfiniteChannel(p.fsm.outgoingCh)
+	})
+	return p
+}
+
+func recvRTCTestPaths(t *testing.T, p *peer) []*table.Path {
+	t.Helper()
+	select {
+	case o := <-p.fsm.outgoingCh.Out():
+		return o.(*fsmOutgoingMsg).Paths
+	case <-time.After(time.Second):
+		t.Fatalf("timed out waiting for outbound paths to %s", p.ID())
+		return nil
+	}
+}
+
+func newRTCTestServer(t *testing.T) *BgpServer {
+	t.Helper()
+	s := NewBgpServer()
+	go s.Serve()
+	require.NoError(t, s.StartBgp(context.Background(), &api.StartBgpRequest{
+		Global: &api.Global{Asn: 65001, RouterId: "1.1.1.1", ListenPort: -1},
+	}))
+	t.Cleanup(func() {
+		require.NoError(t, s.StopBgp(context.Background(), &api.StopBgpRequest{}))
+	})
+	return s
+}
+
+func rtcTestPath(t *testing.T, source *peer, withdraw bool) *table.Path {
+	t.Helper()
+	_, rt, err := parseRDRT("65001:100")
+	require.NoError(t, err)
+	nh, err := bgp.NewPathAttributeNextHop(netip.MustParseAddr(source.ID()))
+	require.NoError(t, err)
+	return table.NewPath(bgp.RF_RTC_UC, source.peerInfo.Load(), bgp.PathNLRI{
+		NLRI: bgp.NewRouteTargetMembershipNLRI(65001, rt),
+	}, withdraw, []bgp.PathAttributeInterface{bgp.NewPathAttributeOrigin(0), nh}, time.Now(), false)
+}
+
+// The local RT membership of a VRF is the best path and is sent to the
+// non-client Y. When the VRF is deleted, the best path is the one of Y, but
+// the client Z still has the RT. Y must be told about the interest of Z,
+// not get a withdrawal.
+func TestRTCLocalMembershipDeletedKeepsClientInterest(t *testing.T) {
+	s := newRTCTestServer(t)
+	y := newRTCTestPeer(t, s, "10.0.0.1", false)
+	z := newRTCTestPeer(t, s, "10.0.0.2", true)
+
+	addVrf(t, s, "vrf1", "65001:100", []string{"65001:100"}, []string{"65001:100"}, 1)
+	sent := recvRTCTestPaths(t, y)
+	require.Len(t, sent, 1)
+	require.True(t, sent[0].IsLocal())
+	sent = recvRTCTestPaths(t, z)
+	require.Len(t, sent, 1)
+	require.True(t, sent[0].IsLocal())
+
+	// The local path stays the best one, so nothing is sent.
+	s.propagateUpdate(nil, []*table.Path{rtcTestPath(t, y, false)})
+	s.propagateUpdate(nil, []*table.Path{rtcTestPath(t, z, false)})
+
+	require.NoError(t, s.DeleteVrf(context.Background(), &api.DeleteVrfRequest{Name: "vrf1"}))
+	sent = recvRTCTestPaths(t, y)
+	require.Len(t, sent, 1)
+	t.Logf("to Y: withdraw=%v source=%s", sent[0].IsWithdraw, sent[0].GetSource().Address)
+	require.False(t, sent[0].IsWithdraw, "Y must not lose the interest of Z")
+	require.Equal(t, z.ID(), sent[0].GetSource().Address.String())
+}
+
+// RFC 4684 3.2 rule ii prefers a client path only when the best path is from
+// a non-client peer. With a local best path, the non-client Y gets the local
+// path.
+func TestRTCLocalBestIsSentToNonClient(t *testing.T) {
+	s := newRTCTestServer(t)
+	y := newRTCTestPeer(t, s, "10.0.0.1", false)
+	z := newRTCTestPeer(t, s, "10.0.0.2", true)
+
+	// The path of the client Z is reflected to Y, and back to Z.
+	s.propagateUpdate(nil, []*table.Path{rtcTestPath(t, z, false)})
+	sent := recvRTCTestPaths(t, y)
+	require.Len(t, sent, 1)
+	require.Equal(t, z.ID(), sent[0].GetSource().Address.String())
+	recvRTCTestPaths(t, z)
+
+	addVrf(t, s, "vrf1", "65001:100", []string{"65001:100"}, []string{"65001:100"}, 1)
+	sent = recvRTCTestPaths(t, y)
+	require.Len(t, sent, 1)
+	t.Logf("to Y: local=%v source=%s", sent[0].IsLocal(), sent[0].GetSource().Address)
+	require.True(t, sent[0].IsLocal(), "the best path is local, so rule ii does not apply")
+}
+
+// The local RT membership of a VRF is sent to the iBGP peer Y, which has
+// the RT too. When the VRF is deleted, only the path of Y is left, and it
+// is not sent back to Y. Y must get a withdrawal.
+func TestRTCLocalMembershipDeletedIsWithdrawn(t *testing.T) {
+	s := newRTCTestServer(t)
+	y := newRTCTestPeer(t, s, "10.0.0.1", false)
+
+	addVrf(t, s, "vrf1", "65001:100", []string{"65001:100"}, []string{"65001:100"}, 1)
+	sent := recvRTCTestPaths(t, y)
+	require.Len(t, sent, 1)
+	require.True(t, sent[0].IsLocal())
+
+	// The local path stays the best one, so nothing is sent.
+	s.propagateUpdate(nil, []*table.Path{rtcTestPath(t, y, false)})
+
+	require.NoError(t, s.DeleteVrf(context.Background(), &api.DeleteVrfRequest{Name: "vrf1"}))
+	sent = recvRTCTestPaths(t, y)
+	require.Len(t, sent, 1)
+	require.True(t, sent[0].IsWithdraw)
+	require.False(t, y.hasPathAlreadyBeenSent(sent[0]))
+}
+
+// newOutgoingTestPeer returns an established peer of peerAS with the IPv4
+// unicast family, registered in the neighbor map of s. update, if not nil,
+// changes the neighbor configuration.
+func newOutgoingTestPeer(t *testing.T, s *BgpServer, address string, peerAS uint32, update func(*oc.Neighbor)) *peer {
+	t.Helper()
+	addr := netip.MustParseAddr(address)
+	p := newPeerandInfo(t, 65001, peerAS, address, s.globalRib)
+	p.policy = s.policy
+	p.fsm.state.Store(bgp.BGP_FSM_ESTABLISHED)
+	p.fsm.familyMap.Store(map[bgp.Family]bgp.BGPAddPathMode{bgp.RF_IPv4_UC: bgp.BGP_ADD_PATH_NONE})
+	if update != nil {
+		p.fsm.lock.Lock()
+		conf := p.fsm.pConf.ReadCopy()
+		update(&conf)
+		p.fsm.pConf.Update(&conf)
+		p.fsm.lock.Unlock()
+	}
+	require.NoError(t, s.mgmtOperation(func() error {
+		s.neighborMap[addr] = p
+		return nil
+	}, true))
+	t.Cleanup(func() {
+		require.NoError(t, s.mgmtOperation(func() error {
+			delete(s.neighborMap, addr)
+			return nil
+		}, false))
+		cleanInfiniteChannel(p.fsm.outgoingCh)
+	})
+	return p
+}
+
+// setGlobalExportPolicy sets the global export policy. With rejectCommunity,
+// a statement rejects the paths with the community 65000:1.
+func setGlobalExportPolicy(t *testing.T, s *BgpServer, rejectCommunity bool, defaultAction api.RouteAction) {
+	t.Helper()
+	ctx := context.Background()
+	var policies []*api.Policy
+	if rejectCommunity {
+		reject := &api.Policy{
+			Name: "reject-65000-1",
+			Statements: []*api.Statement{{
+				Name: "reject-65000-1",
+				Conditions: &api.Conditions{
+					CommunitySet: &api.MatchSet{Name: "reject-65000-1", Type: api.MatchSet_TYPE_ANY},
+				},
+				Actions: &api.Actions{RouteAction: api.RouteAction_ROUTE_ACTION_REJECT},
+			}},
+		}
+		require.NoError(t, s.AddDefinedSet(ctx, &api.AddDefinedSetRequest{DefinedSet: &api.DefinedSet{
+			DefinedType: api.DefinedType_DEFINED_TYPE_COMMUNITY,
+			Name:        "reject-65000-1",
+			List:        []string{"65000:1"},
+		}}))
+		require.NoError(t, s.AddPolicy(ctx, &api.AddPolicyRequest{Policy: reject}))
+		policies = append(policies, reject)
+	}
+	require.NoError(t, s.SetPolicyAssignment(ctx, &api.SetPolicyAssignmentRequest{
+		Assignment: &api.PolicyAssignment{
+			Name:          table.GLOBAL_RIB_NAME,
+			Direction:     api.PolicyDirection_POLICY_DIRECTION_EXPORT,
+			Policies:      policies,
+			DefaultAction: defaultAction,
+		},
+	}))
+}
+
+func ipv4OutgoingTestPath(t *testing.T, source *table.PeerInfo, prefix string, asPath []uint32, community uint32, withdraw bool) *table.Path {
+	t.Helper()
+	nlri, err := bgp.NewIPAddrPrefix(netip.MustParsePrefix(prefix))
+	require.NoError(t, err)
+	nh, err := bgp.NewPathAttributeNextHop(source.Address)
+	require.NoError(t, err)
+	attrs := []bgp.PathAttributeInterface{
+		bgp.NewPathAttributeOrigin(0),
+		bgp.NewPathAttributeAsPath([]bgp.AsPathParamInterface{bgp.NewAs4PathParam(2, asPath)}),
+		nh,
+	}
+	if community != 0 {
+		attrs = append(attrs, bgp.NewPathAttributeCommunities([]uint32{community}))
+	}
+	return table.NewPath(bgp.RF_IPv4_UC, source, bgp.PathNLRI{NLRI: nlri}, withdraw, attrs, time.Now(), false)
+}
+
+// The export policy is changed to reject everything, then the path of a
+// destination that was advertised changes. The peer must get a withdrawal.
+func TestWithdrawSentPathAfterExportPolicyChange(t *testing.T) {
+	s := newRTCTestServer(t)
+	p := newOutgoingTestPeer(t, s, "10.0.0.1", 65002, nil)
+	source := newPeerandInfo(t, 65001, 65001, "10.0.0.2", s.globalRib).peerInfo.Load()
+
+	s.propagateUpdate(nil, []*table.Path{ipv4OutgoingTestPath(t, source, "192.0.2.0/24", []uint32{65010}, 0, false)})
+	sent := recvRTCTestPaths(t, p)
+	require.Len(t, sent, 1)
+	require.False(t, sent[0].IsWithdraw)
+
+	setGlobalExportPolicy(t, s, false, api.RouteAction_ROUTE_ACTION_REJECT)
+	s.propagateUpdate(nil, []*table.Path{ipv4OutgoingTestPath(t, source, "192.0.2.0/24", []uint32{65010, 65011}, 0, false)})
+	sent = recvRTCTestPaths(t, p)
+	require.Len(t, sent, 1)
+	require.True(t, sent[0].IsWithdraw)
+	require.False(t, p.hasPathAlreadyBeenSent(sent[0]))
+}
+
+// A path rejected by the export policy is not advertised, so its withdrawal
+// must not be sent either.
+func TestNoWithdrawForPathNotSent(t *testing.T) {
+	s := newRTCTestServer(t)
+	p := newOutgoingTestPeer(t, s, "10.0.0.1", 65002, nil)
+	source := newPeerandInfo(t, 65001, 65001, "10.0.0.2", s.globalRib).peerInfo.Load()
+	setGlobalExportPolicy(t, s, true, api.RouteAction_ROUTE_ACTION_ACCEPT)
+
+	rejected := uint32(65000)<<16 | 1
+	s.propagateUpdate(nil, []*table.Path{ipv4OutgoingTestPath(t, source, "192.0.2.0/24", []uint32{65010}, rejected, false)})
+	s.propagateUpdate(nil, []*table.Path{ipv4OutgoingTestPath(t, source, "192.0.2.0/24", []uint32{65010}, rejected, true)})
+	// The queue keeps the order, so this path is the first one the peer
+	// gets if nothing was sent for the other prefix.
+	s.propagateUpdate(nil, []*table.Path{ipv4OutgoingTestPath(t, source, "198.51.100.0/24", []uint32{65010}, 0, false)})
+	sent := recvRTCTestPaths(t, p)
+	require.Len(t, sent, 1)
+	require.False(t, sent[0].IsWithdraw)
+	require.Equal(t, "198.51.100.0/24", sent[0].GetPrefix())
+}
+
+// With replace-peer-as, a path whose AS_PATH has the AS of the peer is
+// advertised with the AS replaced. Its withdrawal must be sent too.
+func TestReplacePeerAsWithdrawal(t *testing.T) {
+	s := newRTCTestServer(t)
+	p := newOutgoingTestPeer(t, s, "10.0.0.1", 65002, func(conf *oc.Neighbor) {
+		conf.AsPathOptions.Config.ReplacePeerAs = true
+		conf.AsPathOptions.State.ReplacePeerAs = true
+	})
+	source := newPeerandInfo(t, 65001, 65001, "10.0.0.2", s.globalRib).peerInfo.Load()
+
+	s.propagateUpdate(nil, []*table.Path{ipv4OutgoingTestPath(t, source, "192.0.2.0/24", []uint32{65002, 65010}, 0, false)})
+	sent := recvRTCTestPaths(t, p)
+	require.Len(t, sent, 1)
+	require.False(t, sent[0].IsWithdraw)
+	require.NotContains(t, sent[0].GetAsList(), uint32(65002))
+
+	s.propagateUpdate(nil, []*table.Path{ipv4OutgoingTestPath(t, source, "192.0.2.0/24", []uint32{65002, 65010}, 0, true)})
+	sent = recvRTCTestPaths(t, p)
+	require.Len(t, sent, 1)
+	require.True(t, sent[0].IsWithdraw)
+	require.False(t, p.hasPathAlreadyBeenSent(sent[0]))
+}
+
+// A peer attached to a VRF gets a VPN path without its RD. A path of the
+// same prefix with another RD, which the VRF does not import, is a different
+// destination and must not withdraw the path that the peer has.
+func TestVRFPeerKeepsPathOfOtherRD(t *testing.T) {
+	s := newRTCTestServer(t)
+	addVrf(t, s, "red", "10:10", []string{"10:10"}, []string{"10:10"}, 1)
+	addVrf(t, s, "blue", "20:20", []string{"20:20"}, []string{"20:20"}, 2)
+	p := newOutgoingTestPeer(t, s, "10.0.0.1", 65002, func(conf *oc.Neighbor) {
+		conf.Config.Vrf = "red"
+		conf.State.Vrf = "red"
+	})
+	source := newPeerandInfo(t, 65001, 65001, "10.0.0.2", s.globalRib).peerInfo.Load()
+
+	vpnPath := func(rdrt string) *table.Path {
+		rd, rt, err := parseRDRT(rdrt)
+		require.NoError(t, err)
+		nlri, err := bgp.NewLabeledVPNIPAddrPrefix(netip.MustParsePrefix("192.0.2.0/24"), *bgp.NewMPLSLabelStack(100), rd)
+		require.NoError(t, err)
+		nh, err := bgp.NewPathAttributeNextHop(source.Address)
+		require.NoError(t, err)
+		return table.NewPath(bgp.RF_IPv4_VPN, source, bgp.PathNLRI{NLRI: nlri}, false, []bgp.PathAttributeInterface{
+			bgp.NewPathAttributeOrigin(0),
+			bgp.NewPathAttributeAsPath([]bgp.AsPathParamInterface{bgp.NewAs4PathParam(2, []uint32{65010})}),
+			nh,
+			bgp.NewPathAttributeExtendedCommunities([]bgp.ExtendedCommunityInterface{rt}),
+		}, time.Now(), false)
+	}
+
+	s.propagateUpdate(nil, []*table.Path{vpnPath("10:10")})
+	sent := recvRTCTestPaths(t, p)
+	require.Len(t, sent, 1)
+	require.False(t, sent[0].IsWithdraw)
+
+	// The path of blue, then its withdrawal. Nothing is sent for them, so
+	// the next thing the peer gets is the withdrawal of the red path.
+	blue := vpnPath("20:20")
+	s.propagateUpdate(nil, []*table.Path{blue})
+	s.propagateUpdate(nil, []*table.Path{blue.Clone(true)})
+	require.True(t, p.hasPathAlreadyBeenSent(sent[0]))
+	s.propagateUpdate(nil, []*table.Path{vpnPath("10:10").Clone(true)})
+	sent = recvRTCTestPaths(t, p)
+	require.Len(t, sent, 1)
+	require.True(t, sent[0].IsWithdraw)
+	require.Equal(t, "192.0.2.0/24", sent[0].GetPrefix())
+	require.False(t, p.hasPathAlreadyBeenSent(sent[0]))
+}
+
+// A route target supplied by an eBGP VRF peer must not import its route into
+// another VRF, while non-route-target extended communities and the VRF's own
+// ExportRt remain intact.
+func TestVRFPeerRouteTargetStripped(t *testing.T) {
+	s := newRTCTestServer(t)
+	addVrf(t, s, "red", "65000:100", []string{"65000:100"}, []string{"65000:100"}, 1)
+	addVrf(t, s, "blue", "65000:200", []string{"65000:200"}, []string{"65000:200"}, 2)
+
+	redPeer := newOutgoingTestPeer(t, s, "127.0.0.2", 65001, func(conf *oc.Neighbor) {
+		conf.Config.Vrf = "red"
+		conf.State.Vrf = "red"
+	})
+	bluePeer := newOutgoingTestPeer(t, s, "127.0.0.3", 65002, func(conf *oc.Neighbor) {
+		conf.Config.Vrf = "blue"
+		conf.State.Vrf = "blue"
+	})
+
+	_, blueRT, err := parseRDRT("65000:200")
+	require.NoError(t, err)
+	soo := bgp.NewTwoOctetAsSpecificExtended(bgp.EC_SUBTYPE_ROUTE_ORIGIN, 65001, 1, true)
+	nlri, err := bgp.NewIPAddrPrefix(netip.MustParsePrefix("198.18.20.0/24"))
+	require.NoError(t, err)
+	nh, err := bgp.NewPathAttributeNextHop(netip.MustParseAddr("192.0.2.10"))
+	require.NoError(t, err)
+
+	source := redPeer.peerInfo.Load()
+	path := table.NewPath(bgp.RF_IPv4_UC, source, bgp.PathNLRI{NLRI: nlri}, false, []bgp.PathAttributeInterface{
+		bgp.NewPathAttributeOrigin(0),
+		bgp.NewPathAttributeAsPath([]bgp.AsPathParamInterface{bgp.NewAs4PathParam(2, []uint32{65001})}),
+		nh,
+		bgp.NewPathAttributeExtendedCommunities([]bgp.ExtendedCommunityInterface{blueRT, soo}),
+	}, time.Now(), false)
+
+	s.propagateUpdate(redPeer, []*table.Path{path})
+
+	// Send a legitimate route from another peer in blue as a sentinel: if red's
+	// foreign-RT route leaked into blue, bluePeer receives 198.18.20.0/24 first.
+	blueSender := newOutgoingTestPeer(t, s, "127.0.0.4", 65003, func(conf *oc.Neighbor) {
+		conf.Config.Vrf = "blue"
+		conf.State.Vrf = "blue"
+	})
+	blueNLRI, err := bgp.NewIPAddrPrefix(netip.MustParsePrefix("198.51.100.0/24"))
+	require.NoError(t, err)
+	bluePath := table.NewPath(bgp.RF_IPv4_UC, blueSender.peerInfo.Load(), bgp.PathNLRI{NLRI: blueNLRI}, false, []bgp.PathAttributeInterface{
+		bgp.NewPathAttributeOrigin(0),
+		bgp.NewPathAttributeAsPath([]bgp.AsPathParamInterface{bgp.NewAs4PathParam(2, []uint32{65003})}),
+		nh,
+	}, time.Now(), false)
+	s.propagateUpdate(blueSender, []*table.Path{bluePath})
+
+	sent := recvRTCTestPaths(t, bluePeer)
+	require.Len(t, sent, 1)
+	require.Equal(t, "198.51.100.0/24", sent[0].GetPrefix())
+
+	tbl, ok := s.globalRib.GetTable(bgp.RF_IPv4_VPN)
+	require.True(t, ok)
+	var redPaths []*table.Path
+	for _, dst := range tbl.GetDestinations() {
+		if dst.GetNlri().String() == "65000:100:198.18.20.0/24" {
+			redPaths = append(redPaths, dst.GetAllKnownPathList()...)
+		}
+	}
+	require.Len(t, redPaths, 1)
+	rts := redPaths[0].GetRouteTargets()
+	require.Len(t, rts, 1)
+	require.Equal(t, "65000:100", rts[0].String())
+	require.Len(t, redPaths[0].GetExtCommunities(), 2)
+}
+
+// The local RT membership is not sent to Y while the export policy rejects
+// it. After the policy accepts it, the next change of the destination
+// leaves the local path as the best one, but Y never got it, so it is sent.
+func TestRTCLocalBestNotSentIsSent(t *testing.T) {
+	s := newRTCTestServer(t)
+	y := newRTCTestPeer(t, s, "10.0.0.1", false)
+	z := newRTCTestPeer(t, s, "10.0.0.2", false)
+
+	setGlobalExportPolicy(t, s, false, api.RouteAction_ROUTE_ACTION_REJECT)
+	addVrf(t, s, "vrf1", "65001:100", []string{"65001:100"}, []string{"65001:100"}, 1)
+	setGlobalExportPolicy(t, s, false, api.RouteAction_ROUTE_ACTION_ACCEPT)
+
+	s.propagateUpdate(nil, []*table.Path{rtcTestPath(t, z, false)})
+	sent := recvRTCTestPaths(t, y)
+	require.Len(t, sent, 1)
+	require.False(t, sent[0].IsWithdraw)
+	require.True(t, sent[0].IsLocal())
+}
+
+// newSecondaryRouteTestSetup returns a server with a route server client
+// that has secondary-route on, and two route server clients that send paths.
+func newSecondaryRouteTestSetup(t *testing.T) (*BgpServer, *peer, *peer, *peer) {
+	t.Helper()
+	s := newRTCTestServer(t)
+	makeClient := func(address string, asn uint32, secondary bool) *peer {
+		t.Helper()
+		p := newPeerandInfo(t, 65001, asn, address, s.rsRib)
+		p.fsm.lock.Lock()
+		conf := p.fsm.pConf.ReadCopy()
+		conf.RouteServer.Config.RouteServerClient = true
+		conf.RouteServer.Config.SecondaryRoute = secondary
+		p.fsm.pConf.Update(&conf)
+		p.fsm.lock.Unlock()
+		info := *p.peerInfo.Load()
+		info.RouteServerClient = true
+		p.peerInfo.Store(&info)
+		p.tableId = p.ID()
+		p.policy = s.policy
+		p.fsm.state.Store(bgp.BGP_FSM_ESTABLISHED)
+		p.fsm.familyMap.Store(map[bgp.Family]bgp.BGPAddPathMode{bgp.RF_IPv4_UC: bgp.BGP_ADD_PATH_NONE})
+		return p
+	}
+	target := makeClient("10.0.0.1", 65002, true)
+	a := makeClient("10.0.0.2", 65003, false)
+	b := makeClient("10.0.0.3", 65004, false)
+	for _, source := range []*peer{a, b} {
+		require.NoError(t, s.policy.SetPolicyAssignment(source.TableID(), table.POLICY_DIRECTION_IMPORT, nil, table.ROUTE_TYPE_ACCEPT))
+	}
+	addr := netip.MustParseAddr("10.0.0.1")
+	require.NoError(t, s.mgmtOperation(func() error {
+		s.neighborMap[addr] = target
+		return nil
+	}, true))
+	t.Cleanup(func() {
+		require.NoError(t, s.mgmtOperation(func() error {
+			delete(s.neighborMap, addr)
+			return nil
+		}, false))
+		cleanInfiniteChannel(target.fsm.outgoingCh)
+	})
+	return s, target, a, b
+}
+
+func setTargetExportPolicy(t *testing.T, s *BgpServer, target *peer, rejectCommunity bool, defaultAction api.RouteAction) {
+	t.Helper()
+	ctx := context.Background()
+	var policies []*api.Policy
+	if rejectCommunity {
+		reject := &api.Policy{
+			Name: "reject-65000-1",
+			Statements: []*api.Statement{{
+				Name: "reject-65000-1",
+				Conditions: &api.Conditions{
+					CommunitySet: &api.MatchSet{Name: "reject-65000-1", Type: api.MatchSet_TYPE_ANY},
+				},
+				Actions: &api.Actions{RouteAction: api.RouteAction_ROUTE_ACTION_REJECT},
+			}},
+		}
+		require.NoError(t, s.AddDefinedSet(ctx, &api.AddDefinedSetRequest{DefinedSet: &api.DefinedSet{
+			DefinedType: api.DefinedType_DEFINED_TYPE_COMMUNITY,
+			Name:        "reject-65000-1",
+			List:        []string{"65000:1"},
+		}}))
+		require.NoError(t, s.AddPolicy(ctx, &api.AddPolicyRequest{Policy: reject}))
+		policies = append(policies, reject)
+	}
+	require.NoError(t, s.SetPolicyAssignment(ctx, &api.SetPolicyAssignmentRequest{
+		Assignment: &api.PolicyAssignment{
+			Name:          target.TableID(),
+			Direction:     api.PolicyDirection_POLICY_DIRECTION_EXPORT,
+			Policies:      policies,
+			DefaultAction: defaultAction,
+		},
+	}))
+}
+
+func TestSecondaryRouteWithdrawAfterExportPolicyChange(t *testing.T) {
+	s, target, a, _ := newSecondaryRouteTestSetup(t)
+
+	s.propagateUpdate(a, []*table.Path{ipv4OutgoingTestPath(t, a.peerInfo.Load(), "192.0.2.0/24", []uint32{65003}, 0, false)})
+	sent := recvRTCTestPaths(t, target)
+	require.Len(t, sent, 1)
+	require.False(t, sent[0].IsWithdraw)
+
+	setTargetExportPolicy(t, s, target, false, api.RouteAction_ROUTE_ACTION_REJECT)
+	s.propagateUpdate(a, []*table.Path{ipv4OutgoingTestPath(t, a.peerInfo.Load(), "192.0.2.0/24", []uint32{65003, 65010}, 0, false)})
+	sent = recvRTCTestPaths(t, target)
+	require.Len(t, sent, 1)
+	require.True(t, sent[0].IsWithdraw)
+	require.False(t, target.hasPathAlreadyBeenSent(sent[0]))
+}
+
+func TestSecondaryRouteNoWithdrawForPathNotSent(t *testing.T) {
+	s, target, a, _ := newSecondaryRouteTestSetup(t)
+	setTargetExportPolicy(t, s, target, true, api.RouteAction_ROUTE_ACTION_ACCEPT)
+
+	rejected := uint32(65000)<<16 | 1
+	s.propagateUpdate(a, []*table.Path{ipv4OutgoingTestPath(t, a.peerInfo.Load(), "192.0.2.0/24", []uint32{65003}, rejected, false)})
+	s.propagateUpdate(a, []*table.Path{ipv4OutgoingTestPath(t, a.peerInfo.Load(), "192.0.2.0/24", []uint32{65003}, rejected, true)})
+	// The queue keeps the order, so this path is the first one the peer
+	// gets if nothing was sent for the other prefix.
+	s.propagateUpdate(a, []*table.Path{ipv4OutgoingTestPath(t, a.peerInfo.Load(), "198.51.100.0/24", []uint32{65003}, 0, false)})
+	sent := recvRTCTestPaths(t, target)
+	require.Len(t, sent, 1)
+	require.False(t, sent[0].IsWithdraw)
+	require.Equal(t, "198.51.100.0/24", sent[0].GetPrefix())
+}
+
+// The best path has an IPv6 next hop and the peer does not support the
+// extended next hop encoding, so rejectedByCapabilities rejects it.
+// With secondary-route, the next path is advertised instead.
+func TestSecondaryRouteSkipsPathTurnedIntoWithdrawal(t *testing.T) {
+	s, target, a, b := newSecondaryRouteTestSetup(t)
+
+	s.propagateUpdate(b, []*table.Path{ipv4OutgoingTestPath(t, b.peerInfo.Load(), "192.0.2.0/24", []uint32{65004}, 0, false)})
+	sent := recvRTCTestPaths(t, target)
+	require.Len(t, sent, 1)
+	require.Equal(t, b.ID(), sent[0].GetSource().Address.String())
+
+	nlri, err := bgp.NewIPAddrPrefix(netip.MustParsePrefix("192.0.2.0/24"))
+	require.NoError(t, err)
+	mp, err := bgp.NewPathAttributeMpReachNLRI(bgp.RF_IPv4_UC, []bgp.PathNLRI{{NLRI: nlri}}, netip.MustParseAddr("2001:db8::2"))
+	require.NoError(t, err)
+	v6nh := table.NewPath(bgp.RF_IPv4_UC, a.peerInfo.Load(), bgp.PathNLRI{NLRI: nlri}, false, []bgp.PathAttributeInterface{
+		bgp.NewPathAttributeOrigin(0),
+		bgp.NewPathAttributeAsPath([]bgp.AsPathParamInterface{bgp.NewAs4PathParam(2, []uint32{65003})}),
+		mp,
+		bgp.NewPathAttributeLocalPref(200),
+	}, time.Now(), false)
+	require.True(t, v6nh.GetNexthop().Is6())
+	s.propagateUpdate(a, []*table.Path{v6nh})
+	tbl, ok := s.rsRib.GetTable(bgp.RF_IPv4_UC)
+	require.True(t, ok)
+	dsts := tbl.GetDestinations()
+	require.Len(t, dsts, 1)
+	require.Equal(t, a.ID(), dsts[0].GetAllKnownPathList()[0].GetSource().Address.String())
+
+	sent = recvRTCTestPaths(t, target)
+	require.Len(t, sent, 1)
+	require.False(t, sent[0].IsWithdraw, "the next path is advertised")
+	require.Equal(t, b.ID(), sent[0].GetSource().Address.String())
+}
+
+// The best path has the AS of the route server client in AS_PATH, so the
+// client cannot use it. With secondary-route, the client gets the next path,
+// both when a path changes and when all the paths are sent to the client.
+func TestSecondaryRouteSkipsPathWithClientAS(t *testing.T) {
+	s, target, a, b := newSecondaryRouteTestSetup(t)
+
+	s.propagateUpdate(b, []*table.Path{ipv4OutgoingTestPath(t, b.peerInfo.Load(), "192.0.2.0/24", []uint32{65004, 65010, 65011}, 0, false)})
+	sent := recvRTCTestPaths(t, target)
+	require.Len(t, sent, 1)
+	require.Equal(t, b.ID(), sent[0].GetSource().Address.String())
+
+	// The path of a is better, but it has the AS of target. The path of b
+	// is still the one to send.
+	s.propagateUpdate(a, []*table.Path{ipv4OutgoingTestPath(t, a.peerInfo.Load(), "192.0.2.0/24", []uint32{65003, 65002}, 0, false)})
+	sent = recvRTCTestPaths(t, target)
+	require.Len(t, sent, 1)
+	require.False(t, sent[0].IsWithdraw)
+	require.Equal(t, b.ID(), sent[0].GetSource().Address.String())
+	tbl, ok := s.rsRib.GetTable(bgp.RF_IPv4_UC)
+	require.True(t, ok)
+	dsts := tbl.GetDestinations()
+	require.Len(t, dsts, 1)
+	require.Equal(t, a.ID(), dsts[0].GetAllKnownPathList()[0].GetSource().Address.String())
+
+	var got []string
+	s.getBestFromLocalCallback(target, []bgp.Family{bgp.RF_IPv4_UC}, false, false, func(paths, _ []*table.Path) {
+		for _, p := range paths {
+			got = append(got, p.GetSource().Address.String())
+		}
+	})
+	require.Equal(t, []string{b.ID()}, got)
+}
+
+// The route server client has secondary-route on and ADD-PATH send on for
+// IPv4 unicast. ADD-PATH chooses the paths of that family, both when a path
+// changes and when all the paths are sent to the peer, such as for a route
+// refresh.
+func TestSecondaryRouteWithAddPathSend(t *testing.T) {
+	s, target, a, b := newSecondaryRouteTestSetup(t)
+	target.fsm.lock.Lock()
+	conf := target.fsm.pConf.ReadCopy()
+	for i := range conf.AfiSafis {
+		if conf.AfiSafis[i].State.Family == bgp.RF_IPv4_UC {
+			conf.AfiSafis[i].AddPaths.Config.SendMax = 4
+			conf.AfiSafis[i].AddPaths.State.SendMax = 4
+		}
+	}
+	target.fsm.pConf.Update(&conf)
+	target.fsm.lock.Unlock()
+	target.fsm.familyMap.Store(map[bgp.Family]bgp.BGPAddPathMode{bgp.RF_IPv4_UC: bgp.BGP_ADD_PATH_SEND})
+	require.True(t, target.isSecondaryRouteEnabled())
+	require.True(t, target.isAddPathSendEnabled(bgp.RF_IPv4_UC))
+
+	s.propagateUpdate(a, []*table.Path{ipv4OutgoingTestPath(t, a.peerInfo.Load(), "192.0.2.0/24", []uint32{65003}, 0, false)})
+	require.Equal(t, []string{"+" + a.ID()}, addPathTestSent(t, target))
+	s.propagateUpdate(b, []*table.Path{ipv4OutgoingTestPath(t, b.peerInfo.Load(), "192.0.2.0/24", []uint32{65004, 65010}, 0, false)})
+	require.Equal(t, []string{"+" + b.ID()}, addPathTestSent(t, target))
+
+	var got []string
+	s.getBestFromLocalCallback(target, []bgp.Family{bgp.RF_IPv4_UC}, false, false, func(paths, _ []*table.Path) {
+		for _, p := range paths {
+			got = append(got, p.GetSource().Address.String())
+		}
+	})
+	require.ElementsMatch(t, []string{a.ID(), b.ID()}, got)
+}
+
+// A full dump, such as the initial advertisement, does not send a
+// withdrawal for an LLGR stale path to a peer without LLGR. The path was
+// never advertised to the peer.
+func TestFullDumpSendsNoWithdrawalForLLGRStalePath(t *testing.T) {
+	s := newRTCTestServer(t)
+	source := newPeerandInfo(t, 65001, 65001, "10.0.0.2", s.globalRib).peerInfo.Load()
+	stale := uint32(bgp.COMMUNITY_LLGR_STALE)
+	s.propagateUpdate(nil, []*table.Path{
+		ipv4OutgoingTestPath(t, source, "192.0.2.0/24", []uint32{65010}, stale, false),
+		ipv4OutgoingTestPath(t, source, "198.51.100.0/24", []uint32{65010}, 0, false),
+	})
+	p := newOutgoingTestPeer(t, s, "10.0.0.1", 65002, nil)
+
+	var paths []*table.Path
+	s.getBestFromLocalCallback(p, []bgp.Family{bgp.RF_IPv4_UC}, false, false, func(l []*table.Path, _ []*table.Path) {
+		paths = l
+	})
+	require.Len(t, paths, 1)
+	require.False(t, paths[0].IsWithdraw)
+	require.Equal(t, "198.51.100.0/24", paths[0].GetPrefix())
+}
+
+func newAddPathTestPeer(t *testing.T, s *BgpServer) *peer {
+	t.Helper()
+	p := newOutgoingTestPeer(t, s, "10.0.0.1", 65002, func(conf *oc.Neighbor) {
+		for i := range conf.AfiSafis {
+			if conf.AfiSafis[i].State.Family == bgp.RF_IPv4_UC {
+				conf.AfiSafis[i].AddPaths.Config.SendMax = 4
+				conf.AfiSafis[i].AddPaths.State.SendMax = 4
+				return
+			}
+		}
+		a := oc.AfiSafi{State: oc.AfiSafiState{Family: bgp.RF_IPv4_UC}}
+		a.AddPaths.Config.SendMax = 4
+		a.AddPaths.State.SendMax = 4
+		conf.AfiSafis = append(conf.AfiSafis, a)
+	})
+	p.fsm.familyMap.Store(map[bgp.Family]bgp.BGPAddPathMode{bgp.RF_IPv4_UC: bgp.BGP_ADD_PATH_SEND})
+	return p
+}
+
+// A path advertised to an ADD-PATH peer becomes LLGR stale. The peer has no
+// LLGR, so the path is withdrawn.
+func TestAddPathWithdrawsPathThatBecomesLLGRStale(t *testing.T) {
+	s := newRTCTestServer(t)
+	p := newAddPathTestPeer(t, s)
+	source := newPeerandInfo(t, 65001, 65001, "10.0.0.2", s.globalRib).peerInfo.Load()
+
+	s.propagateUpdate(nil, []*table.Path{ipv4OutgoingTestPath(t, source, "192.0.2.0/24", []uint32{65010}, 0, false)})
+	sent := recvRTCTestPaths(t, p)
+	require.Len(t, sent, 1)
+	require.False(t, sent[0].IsWithdraw)
+
+	s.propagateUpdate(nil, []*table.Path{ipv4OutgoingTestPath(t, source, "192.0.2.0/24", []uint32{65010}, uint32(bgp.COMMUNITY_LLGR_STALE), false)})
+	sent = recvRTCTestPaths(t, p)
+	require.Len(t, sent, 1)
+	require.True(t, sent[0].IsWithdraw)
+	require.False(t, p.hasPathAlreadyBeenSent(sent[0]))
+}
+
+// An LLGR stale path that was never advertised to an ADD-PATH peer gets no
+// withdrawal.
+func TestAddPathNoWithdrawForLLGRStalePathNotSent(t *testing.T) {
+	s := newRTCTestServer(t)
+	p := newAddPathTestPeer(t, s)
+	source := newPeerandInfo(t, 65001, 65001, "10.0.0.2", s.globalRib).peerInfo.Load()
+
+	s.propagateUpdate(nil, []*table.Path{ipv4OutgoingTestPath(t, source, "192.0.2.0/24", []uint32{65010}, uint32(bgp.COMMUNITY_LLGR_STALE), false)})
+	// The queue keeps the order, so this path is the first one the peer
+	// gets if nothing was sent for the other prefix.
+	s.propagateUpdate(nil, []*table.Path{ipv4OutgoingTestPath(t, source, "198.51.100.0/24", []uint32{65010}, 0, false)})
+	sent := recvRTCTestPaths(t, p)
+	require.Len(t, sent, 1)
+	require.False(t, sent[0].IsWithdraw)
+	require.Equal(t, "198.51.100.0/24", sent[0].GetPrefix())
+}
+
+// The export policy is changed to reject everything, then the path
+// advertised to an ADD-PATH peer is updated. The peer gets a withdrawal.
+func TestAddPathWithdrawAfterExportPolicyChange(t *testing.T) {
+	s := newRTCTestServer(t)
+	p := newAddPathTestPeer(t, s)
+	source := newPeerandInfo(t, 65001, 65001, "10.0.0.2", s.globalRib).peerInfo.Load()
+
+	s.propagateUpdate(nil, []*table.Path{ipv4OutgoingTestPath(t, source, "192.0.2.0/24", []uint32{65010}, 0, false)})
+	sent := recvRTCTestPaths(t, p)
+	require.Len(t, sent, 1)
+	require.False(t, sent[0].IsWithdraw)
+
+	setGlobalExportPolicy(t, s, false, api.RouteAction_ROUTE_ACTION_REJECT)
+	s.propagateUpdate(nil, []*table.Path{ipv4OutgoingTestPath(t, source, "192.0.2.0/24", []uint32{65010, 65011}, 0, false)})
+	sent = recvRTCTestPaths(t, p)
+	require.Len(t, sent, 1)
+	require.True(t, sent[0].IsWithdraw)
+	require.False(t, p.hasPathAlreadyBeenSent(sent[0]))
+}
+
+// addPathTestSources returns n iBGP peers that send paths: 10.0.1.1,
+// 10.0.1.2 and so on.
+func addPathTestSources(t *testing.T, s *BgpServer, n int) []*table.PeerInfo {
+	t.Helper()
+	l := make([]*table.PeerInfo, n)
+	for i := range l {
+		addr := netip.AddrFrom4([4]byte{10, 0, 1, byte(i + 1)})
+		l[i] = newPeerandInfo(t, 65001, 65001, addr.String(), s.globalRib).peerInfo.Load()
+	}
+	return l
+}
+
+// addPathTestPath returns a path of 192.0.2.0/24 from source. A path with a
+// shorter AS_PATH is better, so length sets the order of the paths. The
+// path ID is the last byte of the source address: the adj-out shows one
+// path for each path ID.
+func addPathTestPath(t *testing.T, source *table.PeerInfo, length int, community uint32, withdraw bool) *table.Path {
+	t.Helper()
+	asPath := make([]uint32, length)
+	for i := range asPath {
+		asPath[i] = 65010 + uint32(i)
+	}
+	path := ipv4OutgoingTestPath(t, source, "192.0.2.0/24", asPath, community, withdraw)
+	id := uint32(source.Address.As4()[3])
+	return table.NewPath(bgp.RF_IPv4_UC, source, bgp.PathNLRI{NLRI: path.GetNlri(), ID: id}, withdraw, path.GetPathAttrs(), time.Now(), false)
+}
+
+// addPathTestSent returns the paths that p gets next, one string for each
+// path: "+" for an advertisement or "-" for a withdrawal, then the source
+// address.
+func addPathTestSent(t *testing.T, p *peer) []string {
+	t.Helper()
+	var l []string
+	for _, path := range recvRTCTestPaths(t, p) {
+		op := "+"
+		if path.IsWithdraw {
+			op = "-"
+		}
+		l = append(l, op+path.GetSource().Address.String())
+	}
+	return l
+}
+
+// requireAddPathNothingSent checks that nothing was queued to p. It
+// propagates a path of another prefix, 198.51.100.n/32, and requires it to
+// be the first one that p gets. The queue keeps the order.
+func requireAddPathNothingSent(t *testing.T, s *BgpServer, p *peer, source *table.PeerInfo, n byte) {
+	t.Helper()
+	prefix := netip.PrefixFrom(netip.AddrFrom4([4]byte{198, 51, 100, n}), 32)
+	s.propagateUpdate(nil, []*table.Path{ipv4OutgoingTestPath(t, source, prefix.String(), []uint32{65010}, 0, false)})
+	sent := recvRTCTestPaths(t, p)
+	require.Len(t, sent, 1)
+	require.Equal(t, prefix.String(), sent[0].GetPrefix())
+}
+
+// Send-max is 4. Four paths are sent, then a better path comes. It is sent,
+// and the path that is now the fifth one is withdrawn.
+func TestAddPathSendsBestPathsFirst(t *testing.T) {
+	s := newRTCTestServer(t)
+	p := newAddPathTestPeer(t, s)
+	src := addPathTestSources(t, s, 5)
+
+	for i := 4; i >= 1; i-- {
+		s.propagateUpdate(nil, []*table.Path{addPathTestPath(t, src[i], i+1, 0, false)})
+		require.Equal(t, []string{"+" + src[i].Address.String()}, addPathTestSent(t, p))
+	}
+	s.propagateUpdate(nil, []*table.Path{addPathTestPath(t, src[0], 1, 0, false)})
+	require.ElementsMatch(t, []string{"+" + src[0].Address.String(), "-" + src[4].Address.String()}, addPathTestSent(t, p))
+}
+
+// Send-max is 4. The fifth path is not sent. When one of the first four
+// paths is withdrawn, the fifth path is sent.
+func TestAddPathSendsNextPathAfterWithdrawal(t *testing.T) {
+	s := newRTCTestServer(t)
+	p := newAddPathTestPeer(t, s)
+	src := addPathTestSources(t, s, 5)
+
+	for i := range 4 {
+		s.propagateUpdate(nil, []*table.Path{addPathTestPath(t, src[i], i+1, 0, false)})
+		require.Equal(t, []string{"+" + src[i].Address.String()}, addPathTestSent(t, p))
+	}
+	s.propagateUpdate(nil, []*table.Path{addPathTestPath(t, src[4], 5, 0, false)})
+	requireAddPathNothingSent(t, s, p, src[0], 1)
+
+	s.propagateUpdate(nil, []*table.Path{addPathTestPath(t, src[0], 1, 0, true)})
+	require.ElementsMatch(t, []string{"-" + src[0].Address.String(), "+" + src[4].Address.String()}, addPathTestSent(t, p))
+}
+
+// Send-max is 4. The export policy rejects the second path. Its place is
+// not given to the fifth path.
+func TestAddPathRejectedPathTakesPlace(t *testing.T) {
+	s := newRTCTestServer(t)
+	p := newAddPathTestPeer(t, s)
+	src := addPathTestSources(t, s, 5)
+	setGlobalExportPolicy(t, s, true, api.RouteAction_ROUTE_ACTION_ACCEPT)
+	rejected := uint32(65000)<<16 | 1
+
+	for i := range 5 {
+		community := uint32(0)
+		if i == 1 {
+			community = rejected
+		}
+		s.propagateUpdate(nil, []*table.Path{addPathTestPath(t, src[i], i+1, community, false)})
+		if i == 1 || i == 4 {
+			requireAddPathNothingSent(t, s, p, src[0], byte(i))
+			continue
+		}
+		require.Equal(t, []string{"+" + src[i].Address.String()}, addPathTestSent(t, p))
+	}
+}
+
+// A path that was sent is sent again when it changes, and is not sent
+// again when the same path comes again.
+func TestAddPathSendsChangedPathAgain(t *testing.T) {
+	s := newRTCTestServer(t)
+	p := newAddPathTestPeer(t, s)
+	src := addPathTestSources(t, s, 1)
+
+	s.propagateUpdate(nil, []*table.Path{addPathTestPath(t, src[0], 1, 0, false)})
+	require.Equal(t, []string{"+" + src[0].Address.String()}, addPathTestSent(t, p))
+
+	s.propagateUpdate(nil, []*table.Path{addPathTestPath(t, src[0], 2, 0, false)})
+	require.Equal(t, []string{"+" + src[0].Address.String()}, addPathTestSent(t, p))
+
+	s.propagateUpdate(nil, []*table.Path{addPathTestPath(t, src[0], 2, 0, false)})
+	requireAddPathNothingSent(t, s, p, src[0], 1)
+}
+
+// A path with an unreachable next hop is not sent.
+func TestAddPathSkipsUnreachableNexthop(t *testing.T) {
+	s := newRTCTestServer(t)
+	p := newAddPathTestPeer(t, s)
+	src := addPathTestSources(t, s, 2)
+
+	s.propagateUpdate(nil, []*table.Path{addPathTestPath(t, src[0], 1, 0, false)})
+	require.Equal(t, []string{"+" + src[0].Address.String()}, addPathTestSent(t, p))
+
+	unreachable := addPathTestPath(t, src[1], 2, 0, false)
+	unreachable.IsNexthopInvalid = true
+	s.propagateUpdate(nil, []*table.Path{unreachable})
+	requireAddPathNothingSent(t, s, p, src[0], 1)
+}
+
+// A full dump, such as a route refresh, sends the first send-max paths of
+// a destination only (issue #3597). A soft reset out withdraws a path that
+// was sent before but is not one of them now.
+func TestAddPathFullDumpObeysSendMax(t *testing.T) {
+	s := newRTCTestServer(t)
+	src := addPathTestSources(t, s, 5)
+	for i := range src {
+		s.propagateUpdate(nil, []*table.Path{addPathTestPath(t, src[i], i+1, 0, false)})
+	}
+	p := newAddPathTestPeer(t, s)
+
+	var paths, filtered []*table.Path
+	s.getBestFromLocalCallback(p, []bgp.Family{bgp.RF_IPv4_UC}, false, false, func(l, f []*table.Path) {
+		paths, filtered = l, f
+	})
+	var got []string
+	for _, path := range paths {
+		got = append(got, path.GetSource().Address.String())
+	}
+	require.ElementsMatch(t, []string{src[0].Address.String(), src[1].Address.String(), src[2].Address.String(), src[3].Address.String()}, got)
+	require.Len(t, filtered, 1)
+	require.Equal(t, src[4].Address.String(), filtered[0].GetSource().Address.String())
+
+	// Record the fifth path as sent, as if send-max was larger before.
+	p.updateRoutes(paths...)
+	p.updateRoutes(filtered...)
+	s.softResetOutPeer(p, bgp.RF_IPv4_UC, false)
+	sent := addPathTestSent(t, p)
+	require.Len(t, sent, 5)
+	require.Contains(t, sent, "-"+src[4].Address.String())
+	require.False(t, p.hasPathAlreadyBeenSent(filtered[0]))
+}
+
+// The adj-out shows the paths that send-max keeps from the peer, with
+// SendMaxFiltered set, both with and without EnableFiltered. It shows every
+// path also when the paths were received with the same path ID, as paths
+// from peers without ADD-PATH are.
+func TestAddPathAdjRibOutSendMaxFiltered(t *testing.T) {
+	for _, sameID := range []bool{false, true} {
+		s := newRTCTestServer(t)
+		src := addPathTestSources(t, s, 5)
+		for i := range src {
+			path := addPathTestPath(t, src[i], i+1, 0, false)
+			if sameID {
+				path = table.NewPath(bgp.RF_IPv4_UC, src[i], bgp.PathNLRI{NLRI: path.GetNlri()}, false, path.GetPathAttrs(), time.Now(), false)
+			}
+			s.propagateUpdate(nil, []*table.Path{path})
+		}
+		p := newAddPathTestPeer(t, s)
+
+		for _, enableFiltered := range []bool{false, true} {
+			filtered := make(map[table.PathLocalKey]table.FilteredType)
+			adjRib := s.adjRibOutForListPath(p, bgp.RF_IPv4_UC, enableFiltered, filtered)
+			paths := adjRib.PathList([]bgp.Family{bgp.RF_IPv4_UC}, false)
+			require.Len(t, paths, 5, "sameID=%v enableFiltered=%v", sameID, enableFiltered)
+			for _, path := range paths {
+				isFifth := path.GetSource().Address == src[4].Address
+				require.Equal(t, isFifth, filtered[path.GetLocalKey()]&table.SendMaxFiltered != 0,
+					"sameID=%v enableFiltered=%v source=%s", sameID, enableFiltered, path.GetSource().Address)
+			}
+		}
+	}
+}
+
+// For an RT membership, a peer that is not a route reflector client gets
+// one path chosen from all the paths, even with ADD-PATH. When another path
+// comes and the chosen path does not change, nothing is sent. This avoids
+// an UPDATE loop between a route reflector and its clients.
+func TestAddPathRTCSendsChosenPathOnly(t *testing.T) {
+	s := newRTCTestServer(t)
+	y := newRTCTestPeer(t, s, "10.0.0.1", false)
+	y.fsm.lock.Lock()
+	conf := y.fsm.pConf.ReadCopy()
+	a := oc.AfiSafi{State: oc.AfiSafiState{Family: bgp.RF_RTC_UC}}
+	a.AddPaths.Config.SendMax = 4
+	a.AddPaths.State.SendMax = 4
+	conf.AfiSafis = append(conf.AfiSafis, a)
+	y.fsm.pConf.Update(&conf)
+	y.fsm.lock.Unlock()
+	y.fsm.familyMap.Store(map[bgp.Family]bgp.BGPAddPathMode{bgp.RF_RTC_UC: bgp.BGP_ADD_PATH_SEND})
+	client := newRTCTestPeer(t, s, "10.0.0.2", true)
+
+	addVrf(t, s, "vrf1", "65001:100", []string{"65001:100"}, []string{"65001:100"}, 1)
+	sent := recvRTCTestPaths(t, y)
+	require.Len(t, sent, 1)
+	require.True(t, sent[0].IsLocal())
+
+	// The local path stays the chosen one, so nothing is sent.
+	s.propagateUpdate(client, []*table.Path{rtcTestPath(t, client, false)})
+	addVrf(t, s, "vrf2", "65001:200", []string{"65001:200"}, []string{"65001:200"}, 2)
+	sent = recvRTCTestPaths(t, y)
+	require.Len(t, sent, 1)
+	require.True(t, sent[0].IsLocal())
+	nlri := sent[0].GetNlri().(*bgp.RouteTargetMembershipNLRI)
+	require.Equal(t, "65001:200", nlri.RouteTarget.String())
+}
+
+// rtcVPNTestPath returns a path of RD 65001:1, 10.0.1.0/24 from source, with
+// the path ID id and the Route Target rt. A path with a shorter AS_PATH is
+// better, so length sets the order of the paths.
+func rtcVPNTestPath(t *testing.T, source *table.PeerInfo, id uint32, length int, rt string) *table.Path {
+	t.Helper()
+	rd, err := bgp.ParseRouteDistinguisher("65001:1")
+	require.NoError(t, err)
+	ec, err := bgp.ParseRouteTarget(rt)
+	require.NoError(t, err)
+	nlri, err := bgp.NewLabeledVPNIPAddrPrefix(netip.MustParsePrefix("10.0.1.0/24"), *bgp.NewMPLSLabelStack(100), rd)
+	require.NoError(t, err)
+	nh, err := bgp.NewPathAttributeNextHop(source.Address)
+	require.NoError(t, err)
+	asPath := make([]uint32, length)
+	for i := range asPath {
+		asPath[i] = 65010 + uint32(i)
+	}
+	return table.NewPath(bgp.RF_IPv4_VPN, source, bgp.PathNLRI{NLRI: nlri, ID: id}, false, []bgp.PathAttributeInterface{
+		bgp.NewPathAttributeOrigin(0),
+		bgp.NewPathAttributeAsPath([]bgp.AsPathParamInterface{bgp.NewAs4PathParam(2, asPath)}),
+		nh,
+		bgp.NewPathAttributeExtendedCommunities([]bgp.ExtendedCommunityInterface{ec}),
+	}, time.Now(), false)
+}
+
+// rtcVPNTestMembership returns an RT membership of p for the Route Target
+// 65000:100.
+func rtcVPNTestMembership(t *testing.T, p *peer) *table.Path {
+	t.Helper()
+	nlri, err := bgp.ParseRouteTargetMembershipNLRI("65002:65000:100")
+	require.NoError(t, err)
+	nh, err := bgp.NewPathAttributeNextHop(netip.MustParseAddr(p.ID()))
+	require.NoError(t, err)
+	return table.NewPath(bgp.RF_RTC_UC, p.peerInfo.Load(), bgp.PathNLRI{NLRI: nlri}, false,
+		[]bgp.PathAttributeInterface{bgp.NewPathAttributeOrigin(0), nh}, time.Now(), false)
+}
+
+// newRTCVPNTestPeer returns an eBGP peer of AS 65002 with the RTC and the
+// IPv4 VPN families. ADD-PATH send is enabled for IPv4 VPN with sendMax, or
+// disabled when sendMax is zero.
+func newRTCVPNTestPeer(t *testing.T, s *BgpServer, sendMax uint8) *peer {
+	t.Helper()
+	var update func(*oc.Neighbor)
+	mode := bgp.BGP_ADD_PATH_NONE
+	if sendMax > 0 {
+		update = func(conf *oc.Neighbor) {
+			a := oc.AfiSafi{State: oc.AfiSafiState{Family: bgp.RF_IPv4_VPN}}
+			a.AddPaths.Config.SendMax = sendMax
+			a.AddPaths.State.SendMax = sendMax
+			conf.AfiSafis = append(conf.AfiSafis, a)
+		}
+		mode = bgp.BGP_ADD_PATH_SEND
+	}
+	p := newOutgoingTestPeer(t, s, "10.0.0.1", 65002, update)
+	p.fsm.familyMap.Store(map[bgp.Family]bgp.BGPAddPathMode{
+		bgp.RF_RTC_UC:   bgp.BGP_ADD_PATH_NONE,
+		bgp.RF_IPv4_VPN: mode,
+	})
+	return p
+}
+
+// A destination has two paths with path IDs, both with the Route Target. A
+// peer without ADD-PATH sends the RT membership. It must get the best path
+// only.
+func TestRTCMembershipSendsBestPathOnly(t *testing.T) {
+	s := newRTCTestServer(t)
+	p := newRTCVPNTestPeer(t, s, 0)
+	src := addPathTestSources(t, s, 2)
+	for i, source := range src {
+		require.NotEmpty(t, s.globalRib.Update(rtcVPNTestPath(t, source, 1, i+1, "65000:100")))
+	}
+
+	s.processRTCMembership(p, rtcVPNTestMembership(t, p))
+	require.Equal(t, []string{"+" + src[0].Address.String()}, addPathTestSent(t, p))
+}
+
+// The best path of a destination has another Route Target. The second path
+// has no path ID and has the Route Target of the membership. A peer with
+// ADD-PATH send gets the second path when it sends the membership, and a
+// withdrawal of it when it withdraws the membership.
+func TestRTCMembershipFindsPathThatIsNotBest(t *testing.T) {
+	s := newRTCTestServer(t)
+	p := newRTCVPNTestPeer(t, s, 4)
+	src := addPathTestSources(t, s, 2)
+	require.NotEmpty(t, s.globalRib.Update(rtcVPNTestPath(t, src[0], 0, 1, "65000:1")))
+	require.NotEmpty(t, s.globalRib.Update(rtcVPNTestPath(t, src[1], 0, 2, "65000:100")))
+
+	rtc := rtcVPNTestMembership(t, p)
+	s.processRTCMembership(p, rtc)
+	require.Equal(t, []string{"+" + src[1].Address.String()}, addPathTestSent(t, p))
+
+	s.processRTCMembership(p, rtc.Clone(true))
+	require.Equal(t, []string{"-" + src[1].Address.String()}, addPathTestSent(t, p))
+}
+
+// Send-max is 2. A destination has three paths with the Route Target of the
+// membership. When the peer sends the membership, it gets the first two
+// paths only.
+func TestRTCMembershipAddPathObeysSendMax(t *testing.T) {
+	s := newRTCTestServer(t)
+	p := newRTCVPNTestPeer(t, s, 2)
+	src := addPathTestSources(t, s, 3)
+	for i, source := range src {
+		require.NotEmpty(t, s.globalRib.Update(rtcVPNTestPath(t, source, 0, i+1, "65000:100")))
+	}
+
+	s.processRTCMembership(p, rtcVPNTestMembership(t, p))
+	require.ElementsMatch(t, []string{"+" + src[0].Address.String(), "+" + src[1].Address.String()}, addPathTestSent(t, p))
+}
+
+// Send-max is 2. The best path has another Route Target, so RTC rejects it.
+// Its place is not given to the third path: the peer gets the second path
+// only. When the peer withdraws the membership, the second path is
+// withdrawn.
+func TestRTCMembershipAddPathRejectedPathTakesPlace(t *testing.T) {
+	s := newRTCTestServer(t)
+	p := newRTCVPNTestPeer(t, s, 2)
+	src := addPathTestSources(t, s, 3)
+	require.NotEmpty(t, s.globalRib.Update(rtcVPNTestPath(t, src[0], 0, 1, "65000:1")))
+	require.NotEmpty(t, s.globalRib.Update(rtcVPNTestPath(t, src[1], 0, 2, "65000:100")))
+	require.NotEmpty(t, s.globalRib.Update(rtcVPNTestPath(t, src[2], 0, 3, "65000:100")))
+
+	rtc := rtcVPNTestMembership(t, p)
+	s.processRTCMembership(p, rtc)
+	require.Equal(t, []string{"+" + src[1].Address.String()}, addPathTestSent(t, p))
+
+	s.processRTCMembership(p, rtc.Clone(true))
+	require.Equal(t, []string{"-" + src[1].Address.String()}, addPathTestSent(t, p))
 }

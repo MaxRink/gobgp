@@ -256,3 +256,91 @@ func TestValidate10(t *testing.T) {
 	r = validateOne(table, "10.0.0.0/24", "65001")
 	assert.Equal(r, oc.RPKI_VALIDATION_RESULT_TYPE_VALID)
 }
+
+func TestSortROAs(t *testing.T) {
+	assert := assert.New(t)
+
+	table := NewROATable(logger)
+	add := func(prefix string, prefixLen, maxLen uint8, as uint32, src string) {
+		ip := net.ParseIP(prefix)
+		family := bgp.AFI_IP6
+		if ip.To4() != nil {
+			ip = ip.To4()
+			family = bgp.AFI_IP
+		}
+		table.Add(NewROA(family, ip, prefixLen, maxLen, as, src))
+	}
+	// Add the ROAs of each prefix out of order.
+	add("10.0.0.0", 24, 25, 65001, "b")
+	add("10.0.0.0", 24, 24, 65002, "a")
+	add("10.0.0.0", 24, 25, 65001, "a")
+	add("10.0.0.0", 24, 24, 65001, "a")
+	add("10.0.0.0", 16, 24, 65003, "a")
+	add("10.0.0.0", 16, 16, 65003, "a")
+	add("2001:db8::", 32, 48, 65001, "a")
+	add("2001:db8::", 32, 32, 65002, "a")
+
+	l, err := table.List(bgp.Family(0))
+	assert.NoError(err)
+	SortROAs(l)
+
+	got := make([]string, 0, len(l))
+	for _, r := range l {
+		got = append(got, fmt.Sprintf("%s %d %d %s", r.Network, r.MaxLen, r.AS, r.Src))
+	}
+	assert.Equal([]string{
+		"10.0.0.0/16 16 65003 a",
+		"10.0.0.0/16 24 65003 a",
+		"10.0.0.0/24 24 65001 a",
+		"10.0.0.0/24 24 65002 a",
+		"10.0.0.0/24 25 65001 a",
+		"10.0.0.0/24 25 65001 b",
+		"2001:db8::/32 32 65002 a",
+		"2001:db8::/32 48 65001 a",
+	}, got)
+}
+
+func TestROATableDeleteStale(t *testing.T) {
+	rt := NewROATable(logger)
+	roa := func(prefix string, as uint32, src string) *ROA {
+		p := netip.MustParsePrefix(prefix)
+		return NewROA(bgp.AFI_IP, p.Addr().AsSlice(), uint8(p.Bits()), uint8(p.Bits()), as, src)
+	}
+	count := func() map[string]uint32 {
+		r, _ := rt.Info(bgp.RF_IPv4_UC)
+		return r
+	}
+
+	rt.Add(roa("10.0.0.0/24", 65000, "a"))
+	rt.Add(roa("10.0.1.0/24", 65000, "a"))
+	rt.Add(roa("10.0.1.0/24", 65001, "a"))
+	rt.Add(roa("10.0.1.0/24", 65000, "b"))
+	rt.Add(roa("10.0.2.0/24", 65000, "b"))
+
+	rt.MarkStale("a")
+	// Cache a sends 10.0.0.0/24 again, and a new one.
+	rt.Add(roa("10.0.0.0/24", 65000, "a"))
+	rt.Add(roa("10.0.3.0/24", 65000, "a"))
+	// The stale ROAs are still used until DeleteStale.
+	assert.Equal(t, map[string]uint32{"a": 4, "b": 2}, count())
+
+	rt.DeleteStale("a")
+	assert.Equal(t, map[string]uint32{"a": 2, "b": 2}, count())
+	l, _ := rt.List(bgp.RF_IPv4_UC)
+	got := make([]string, 0, len(l))
+	for _, r := range l {
+		got = append(got, fmt.Sprintf("%s %d %s", r.Network, r.AS, r.Src))
+	}
+	assert.ElementsMatch(t, []string{
+		"10.0.0.0/24 65000 a",
+		"10.0.3.0/24 65000 a",
+		"10.0.1.0/24 65000 b",
+		"10.0.2.0/24 65000 b",
+	}, got)
+
+	// A prefix with no ROA left is removed from the tree.
+	rt.MarkStale("b")
+	rt.DeleteStale("b")
+	_, ok, _ := rt.trees[bgp.RF_IPv4_UC].Get(roa("10.0.2.0/24", 65000, "b").Network)
+	assert.False(t, ok)
+}

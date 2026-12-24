@@ -14,6 +14,110 @@ import (
 	"github.com/osrg/gobgp/v4/pkg/packet/bgp"
 )
 
+// rtcInterestPath builds a path with the given communities. With none, only a
+// default membership can make InterestedIn return true.
+func rtcInterestPath(exts ...bgp.ExtendedCommunityInterface) *Path {
+	return NewPath(bgp.RF_IPv4_UC, nil, bgp.PathNLRI{}, false,
+		[]bgp.PathAttributeInterface{bgp.NewPathAttributeExtendedCommunities(exts)}, time.Time{}, false)
+}
+
+// referenceRTCInterestedIn scans membership buckets directly, independently of
+// the active-length index and any cached masks used by InterestedIn.
+func referenceRTCInterestedIn(rtc *RouteTargetMembershipHandler, path *Path) bool {
+	if rtc == nil || rtc.s == nil {
+		return false
+	}
+	rtc.s.mu.RLock()
+	defer rtc.s.mu.RUnlock()
+	for prefix, members := range rtc.s.m {
+		if len(members) == 0 {
+			continue
+		}
+		if prefix.len <= 32 {
+			return true
+		}
+		for _, rt := range path.GetRouteTargets() {
+			key, err := bgp.ExtCommRouteTargetKey(rt)
+			if err != nil {
+				continue
+			}
+			shift := 96 - prefix.len
+			if key>>shift == prefix.bits>>shift {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func TestInterestedInMembershipPrefixes(t *testing.T) {
+	var exts []bgp.ExtendedCommunityInterface
+	for _, value := range []string{"65000:100", "65000:101", "65001:200", "10.0.0.1:1", "64000.1000:1"} {
+		rt, err := bgp.ParseRouteTarget(value)
+		assert.NoError(t, err)
+		exts = append(exts, rt)
+	}
+	exts = append(exts,
+		bgp.NewTwoOctetAsSpecificExtended(bgp.EC_SUBTYPE_ROUTE_ORIGIN, 65000, 100, true),
+		bgp.NewTwoOctetAsSpecificExtended(bgp.EC_SUBTYPE_ROUTE_TARGET, 65000, 100, false))
+	check := func(rtc *RouteTargetMembershipHandler) {
+		t.Helper()
+		if rtc != nil && rtc.s != nil {
+			seen := make(map[uint8]bool)
+			for _, entry := range rtc.s.masks {
+				assert.False(t, seen[entry.length], "duplicate mask length")
+				seen[entry.length] = true
+				assert.Positive(t, rtc.s.count[entry.length])
+				assert.Equal(t, rtMask(entry.length), entry.mask)
+			}
+			assert.Len(t, seen, len(rtc.s.count))
+		}
+		groups := [][]bgp.ExtendedCommunityInterface{nil, exts}
+		for _, ext := range exts {
+			groups = append(groups, []bgp.ExtendedCommunityInterface{ext})
+		}
+		for _, group := range groups {
+			path := NewPath(bgp.RF_IPv4_UC, nil, bgp.PathNLRI{}, false,
+				[]bgp.PathAttributeInterface{bgp.NewPathAttributeExtendedCommunities(group)}, time.Time{}, false)
+			want := referenceRTCInterestedIn(rtc, path)
+			assert.Equal(t, want, rtc.InterestedIn(path), "communities: %v", group)
+		}
+	}
+	check(nil)
+	check(&RouteTargetMembershipHandler{})
+	rtc := NewRouteTargetMembershipHandler()
+	check(rtc)
+	var paths []*Path
+	for _, ext := range exts[:5] {
+		wire, err := ext.Serialize()
+		assert.NoError(t, err)
+		for length := uint8(33); length <= 96; length++ {
+			path := rtcPathFromWire(t, length, 65001, wire, 0)
+			rtc.SyncAfterImport(path)
+			check(rtc)
+			rtc.SyncAfterImport(path.Clone(true))
+			check(rtc)
+			paths = append(paths, path)
+		}
+	}
+	// Exercise every supported mask together, then remove them incrementally.
+	for _, path := range paths {
+		rtc.SyncAfterImport(path)
+	}
+	check(rtc)
+	for _, path := range paths {
+		rtc.SyncAfterImport(path.Clone(true))
+		check(rtc)
+	}
+	for _, length := range []uint8{0, 32} {
+		path := rtcPathFromWire(t, length, 65001, nil, 0)
+		rtc.SyncAfterImport(path)
+		check(rtc)
+		rtc.SyncAfterImport(path.Clone(true))
+		check(rtc)
+	}
+}
+
 func TestRTMSetAddSubHas(t *testing.T) {
 	pi := &PeerInfo{}
 	attrs := []bgp.PathAttributeInterface{bgp.NewPathAttributeOrigin(0)}
@@ -92,13 +196,14 @@ func TestRTMSetConcurrent(t *testing.T) {
 
 	rt, _ := bgp.ParseRouteTarget("65520:1000000")
 	nlri := bgp.NewRouteTargetMembershipNLRI(65000, rt)
-	rtKey, err := nlri.RouteTargetKey()
-	assert.NoError(t, err)
 
 	s := newRtmSet()
 
 	const goroutines = 20
 	const iters = 500
+	handler := &RouteTargetMembershipHandler{s: s}
+	vpnPath := NewPath(bgp.RF_IPv4_UC, nil, bgp.PathNLRI{}, false,
+		[]bgp.PathAttributeInterface{bgp.NewPathAttributeExtendedCommunities([]bgp.ExtendedCommunityInterface{rt})}, time.Time{}, false)
 
 	var wg sync.WaitGroup
 
@@ -116,14 +221,13 @@ func TestRTMSetConcurrent(t *testing.T) {
 		}(uint32(i))
 	}
 
-	// Readers: concurrent has, running throughout the writes.
+	// Readers: concurrent interest checks, running throughout the writes.
 	for range goroutines {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
 			for range iters {
-				_ = s.contains(rtKey)
-				_ = s.containsAll()
+				_ = handler.InterestedIn(vpnPath)
 			}
 		}()
 	}
@@ -156,23 +260,23 @@ func TestRouteTargetMembershipHandlerDefaultAndRTs(t *testing.T) {
 	rtc.SyncAfterImport(p2)
 	rtc.SyncAfterImport(p3)
 
-	assert.True(t, rtc.HasDefaultRouteTarget())
-	assert.True(t, rtc.HasRouteTarget(rt1))
-	assert.True(t, rtc.HasRouteTarget(rt2))
+	assert.True(t, rtc.InterestedIn(rtcInterestPath()))
+	assert.True(t, rtc.InterestedIn(rtcInterestPath(rt1)))
+	assert.True(t, rtc.InterestedIn(rtcInterestPath(rt2)))
 
 	// The default RT contains every Route Target, including a withdrawn one.
 	rtc.SyncAfterImport(p1.Clone(true))
-	assert.True(t, rtc.HasDefaultRouteTarget())
-	assert.True(t, rtc.HasRouteTarget(rt1))
-	assert.True(t, rtc.HasRouteTarget(rt2))
+	assert.True(t, rtc.InterestedIn(rtcInterestPath()))
+	assert.True(t, rtc.InterestedIn(rtcInterestPath(rt1)))
+	assert.True(t, rtc.InterestedIn(rtcInterestPath(rt2)))
 
 	rtc.SyncAfterImport(p3.Clone(true))
-	assert.False(t, rtc.HasDefaultRouteTarget())
-	assert.False(t, rtc.HasRouteTarget(rt1))
-	assert.True(t, rtc.HasRouteTarget(rt2))
+	assert.False(t, rtc.InterestedIn(rtcInterestPath()))
+	assert.False(t, rtc.InterestedIn(rtcInterestPath(rt1)))
+	assert.True(t, rtc.InterestedIn(rtcInterestPath(rt2)))
 
 	rtc.SyncAfterImport(p2.Clone(true))
-	assert.False(t, rtc.HasRouteTarget(rt2))
+	assert.False(t, rtc.InterestedIn(rtcInterestPath(rt2)))
 }
 
 // rtcPathFromWire decodes an RTC NLRI of length l with the given origin AS
@@ -234,18 +338,18 @@ func TestRouteTargetMembershipHandlerPrefixMatch(t *testing.T) {
 			p := rtcPathFromWire(t, tt.len, 65001, advertised, 0)
 			rtc := NewRouteTargetMembershipHandler()
 			rtc.SyncAfterImport(p)
-			assert.Equal(t, tt.all, rtc.HasDefaultRouteTarget())
+			assert.Equal(t, tt.all, rtc.InterestedIn(rtcInterestPath()))
 			for _, s := range rts {
 				rt, err := bgp.ParseRouteTarget(s)
 				assert.NoError(t, err)
-				assert.Equal(t, slices.Contains(tt.match, s), rtc.HasRouteTarget(rt), s)
+				assert.Equal(t, slices.Contains(tt.match, s), rtc.InterestedIn(rtcInterestPath(rt)), s)
 			}
 
 			rtc.SyncAfterImport(p.Clone(true))
-			assert.False(t, rtc.HasDefaultRouteTarget())
+			assert.False(t, rtc.InterestedIn(rtcInterestPath()))
 			for _, s := range rts {
 				rt, _ := bgp.ParseRouteTarget(s)
-				assert.False(t, rtc.HasRouteTarget(rt), s)
+				assert.False(t, rtc.InterestedIn(rtcInterestPath(rt)), s)
 			}
 			assert.Empty(t, rtc.s.count)
 		})
@@ -279,15 +383,15 @@ func TestRouteTargetMembershipHandlerZeroRouteTarget(t *testing.T) {
 
 			rtc := NewRouteTargetMembershipHandler()
 			rtc.SyncAfterImport(p)
-			assert.False(t, rtc.HasDefaultRouteTarget())
-			assert.False(t, rtc.HasRouteTarget(other))
+			assert.False(t, rtc.InterestedIn(rtcInterestPath()))
+			assert.False(t, rtc.InterestedIn(rtcInterestPath(other)))
 
 			def := rtcPathFromWire(t, 0, 0, nil, 1)
 			rtc.SyncAfterImport(def)
-			assert.True(t, rtc.HasDefaultRouteTarget())
+			assert.True(t, rtc.InterestedIn(rtcInterestPath()))
 			rtc.SyncAfterImport(p.Clone(true))
-			assert.True(t, rtc.HasDefaultRouteTarget(), "withdrawing it must leave the default RT alone")
-			assert.True(t, rtc.HasRouteTarget(other))
+			assert.True(t, rtc.InterestedIn(rtcInterestPath()), "withdrawing it must leave the default RT alone")
+			assert.True(t, rtc.InterestedIn(rtcInterestPath(other)))
 		})
 	}
 }
@@ -311,12 +415,12 @@ func TestRouteTargetMembershipHandlerDefaultAndOriginASOnly(t *testing.T) {
 					withdrawn, other = asOnly, def
 				}
 				rtc.SyncAfterImport(withdrawn.Clone(true))
-				assert.True(t, rtc.HasDefaultRouteTarget())
-				assert.True(t, rtc.HasRouteTarget(rt))
+				assert.True(t, rtc.InterestedIn(rtcInterestPath()))
+				assert.True(t, rtc.InterestedIn(rtcInterestPath(rt)))
 
 				rtc.SyncAfterImport(other.Clone(true))
-				assert.False(t, rtc.HasDefaultRouteTarget())
-				assert.False(t, rtc.HasRouteTarget(rt))
+				assert.False(t, rtc.InterestedIn(rtcInterestPath()))
+				assert.False(t, rtc.InterestedIn(rtcInterestPath(rt)))
 			})
 		}
 	}
@@ -472,8 +576,23 @@ func TestRTMSetCount(t *testing.T) {
 	s.reset()
 	assert.Empty(t, s.count)
 	assert.Empty(t, s.m)
+	assert.Empty(t, s.masks)
 	s.add(p96a)
 	assert.Equal(t, map[uint8]int{96: 1}, s.count, "the set is usable after reset")
+	assert.Equal(t, []rtMembershipMask{{length: 96, mask: rtMask(96)}}, s.masks)
+
+	// Both default lengths must stay ahead of ordinary masks, including
+	// when one default is withdrawn while the other is still present.
+	asOnly := rtcPathFromWire(t, 32, 65001, nil, 0)
+	s.add(def)
+	s.add(asOnly)
+	s.sub(asOnly.Clone(true))
+	assert.Equal(t, uint8(0), s.masks[0].length)
+	s.add(asOnly)
+	s.sub(def.Clone(true))
+	assert.Equal(t, uint8(32), s.masks[0].length)
+	s.sub(asOnly.Clone(true))
+	assert.Equal(t, []rtMembershipMask{{length: 96, mask: rtMask(96)}}, s.masks)
 }
 
 func TestRouteTargetMembershipHandlerSameRTAddPath(t *testing.T) {
@@ -494,24 +613,24 @@ func TestRouteTargetMembershipHandlerSameRTAddPath(t *testing.T) {
 	rtc.SyncAfterImport(p1)
 	rtc.SyncAfterImport(p2)
 	rtc.SyncAfterImport(p3)
-	assert.True(t, rtc.HasRouteTarget(rt1))
+	assert.True(t, rtc.InterestedIn(rtcInterestPath(rt1)))
 
 	// Withdraw p1 -- p2 and p3 still hold rt1 interest.
 	rtc.SyncAfterImport(p1.Clone(true))
-	assert.True(t, rtc.HasRouteTarget(rt1), "still has rt1 via p2 and p3")
+	assert.True(t, rtc.InterestedIn(rtcInterestPath(rt1)), "still has rt1 via p2 and p3")
 
 	// Withdraw p3 -- p2 still holds rt1 interest.
 	rtc.SyncAfterImport(p3.Clone(true))
-	assert.True(t, rtc.HasRouteTarget(rt1), "still has rt1 via p2")
+	assert.True(t, rtc.InterestedIn(rtcInterestPath(rt1)), "still has rt1 via p2")
 
 	// Spurious withdraw: same NLRI as p2 but unknown pathID -- must be a no-op.
 	pSpurious := NewPath(bgp.RF_RTC_UC, pi, bgp.PathNLRI{NLRI: nlri1a, ID: 99}, true, attrs, time.Now(), false)
 	rtc.SyncAfterImport(pSpurious)
-	assert.True(t, rtc.HasRouteTarget(rt1), "spurious withdraw must not remove rt1 interest")
+	assert.True(t, rtc.InterestedIn(rtcInterestPath(rt1)), "spurious withdraw must not remove rt1 interest")
 
 	// Withdraw p2 -- no more rt1 interest.
 	rtc.SyncAfterImport(p2.Clone(true))
-	assert.False(t, rtc.HasRouteTarget(rt1))
+	assert.False(t, rtc.InterestedIn(rtcInterestPath(rt1)))
 }
 
 func makeVPNNLRI(t *testing.T, prefix string, rdAS, rdVal uint16) bgp.PathNLRI {
@@ -537,155 +656,141 @@ func makeVPNPath(t *testing.T, pi *PeerInfo, rts []bgp.ExtendedCommunityInterfac
 	return NewPath(bgp.RF_IPv4_VPN, pi, makeVPNNLRI(t, prefix, 65000, 1), false, attrs, time.Now(), false)
 }
 
-func TestVPNPathIndexRegisterUnregister(t *testing.T) {
+// vpnWithdrawal returns a withdrawal of path as it is received from a peer:
+// it has no attributes, so it has no Route Targets.
+func vpnWithdrawal(path *Path) *Path {
+	return NewPath(path.GetFamily(), path.GetSource(), bgp.PathNLRI{NLRI: path.GetNlri()}, true, nil, time.Now(), false)
+}
+
+func TestVPNRTIndexUpdate(t *testing.T) {
 	pi := &PeerInfo{}
 	rt1, _ := bgp.ParseRouteTarget("65000:1")
 	rt2, _ := bgp.ParseRouteTarget("65000:2")
 
 	p1 := makeVPNPath(t, pi, []bgp.ExtendedCommunityInterface{rt1}, "10.1.0.0/24")
 	p2 := makeVPNPath(t, pi, []bgp.ExtendedCommunityInterface{rt2}, "10.2.0.0/24")
+	d1 := newDestination(p1.GetNlri(), 0, p1)
+	d2 := newDestination(p2.GetNlri(), 0, p2)
 
-	idx := NewVPNPathIndex()
+	idx := newVPNRTIndex()
+	assert.Empty(t, idx.destinations(rt1))
 
-	// Empty index returns nothing.
-	assert.Empty(t, idx.GetPathsByRT(rt1))
-	assert.Empty(t, idx.GetPathsByRT(nil))
+	idx.update(d1, p1, nil)
+	idx.update(d2, p2, nil)
+	assert.Equal(t, []*destination{d1}, idx.destinations(rt1))
+	assert.Equal(t, []*destination{d2}, idx.destinations(rt2))
 
-	// Register p1 under rt1.
-	idx.RegisterPath(p1)
-	assert.Equal(t, []*Path{p1}, idx.GetPathsByRT(rt1))
-	assert.Empty(t, idx.GetPathsByRT(rt2))
+	// A nil Route Target is not a wildcard here. The default RT is handled
+	// by a walk of all destinations, not by the index.
+	assert.Nil(t, idx.destinations(nil))
 
-	// Register p2 under rt2.
-	idx.RegisterPath(p2)
-	assert.Equal(t, []*Path{p2}, idx.GetPathsByRT(rt2))
-
-	// Nil rt is not a wildcard here: RTC wildcard handling uses a full RIB scan
-	// (see TableManager.GetPathsByRT, rtcVPNCandidates), not the per-table index.
-	assert.Nil(t, idx.GetPathsByRT(nil))
-
-	// Unregister p1; rt1 bucket should disappear.
-	idx.UnregisterPath(p1)
-	assert.Empty(t, idx.GetPathsByRT(rt1))
-	assert.Equal(t, []*Path{p2}, idx.GetPathsByRT(rt2))
-
-	// Spurious unregister is a no-op.
-	idx.UnregisterPath(p1)
-	assert.Equal(t, []*Path{p2}, idx.GetPathsByRT(rt2))
-
-	// Withdraw-flagged path is ignored by RegisterPath.
-	idx.RegisterPath(p1.Clone(true))
-	assert.Empty(t, idx.GetPathsByRT(rt1))
+	// The last path of d1 is withdrawn, so d1 leaves the set and the set of
+	// rt1 is deleted. The withdrawal has no Route Targets.
+	d1.knownPathList = nil
+	idx.update(d1, vpnWithdrawal(p1), p1)
+	assert.Empty(t, idx.destinations(rt1))
+	assert.Equal(t, []*destination{d2}, idx.destinations(rt2))
+	assert.Len(t, idx.rts, 1)
 }
 
-func TestVPNPathIndexMultipleRTsPerPath(t *testing.T) {
-	pi := &PeerInfo{}
+// A destination stays in the set of a Route Target while any of its paths
+// has the Route Target. Which path is the best path does not matter.
+func TestVPNRTIndexKeepsDestinationWhileAPathHasRT(t *testing.T) {
 	rt1, _ := bgp.ParseRouteTarget("65000:1")
 	rt2, _ := bgp.ParseRouteTarget("65000:2")
 
-	// Single path carrying both RTs.
-	p := makeVPNPath(t, pi, []bgp.ExtendedCommunityInterface{rt1, rt2}, "10.3.0.0/24")
+	pa := &PeerInfo{Address: netip.MustParseAddr("10.0.0.1")}
+	pb := &PeerInfo{Address: netip.MustParseAddr("10.0.0.2")}
+	p1 := makeVPNPath(t, pa, []bgp.ExtendedCommunityInterface{rt1}, "10.3.0.0/24")
+	p2 := makeVPNPath(t, pb, []bgp.ExtendedCommunityInterface{rt1, rt2}, "10.3.0.0/24")
+	d := newDestination(p1.GetNlri(), 0, p1)
 
-	idx := NewVPNPathIndex()
-	idx.RegisterPath(p)
+	idx := newVPNRTIndex()
+	idx.update(d, p1, nil)
+	d.knownPathList = []*Path{p1, p2}
+	idx.update(d, p2, nil)
+	assert.Equal(t, []*destination{d}, idx.destinations(rt1))
+	assert.Equal(t, []*destination{d}, idx.destinations(rt2))
 
-	assert.Equal(t, []*Path{p}, idx.GetPathsByRT(rt1))
-	assert.Equal(t, []*Path{p}, idx.GetPathsByRT(rt2))
+	// p1 is withdrawn, but p2 still has rt1.
+	d.knownPathList = []*Path{p2}
+	idx.update(d, vpnWithdrawal(p1), p1)
+	assert.Equal(t, []*destination{d}, idx.destinations(rt1))
+	assert.Equal(t, []*destination{d}, idx.destinations(rt2))
 
-	// Unregistering removes p from both RT buckets.
-	idx.UnregisterPath(p)
-	assert.Empty(t, idx.GetPathsByRT(rt1))
-	assert.Empty(t, idx.GetPathsByRT(rt2))
+	// p2 is replaced by a path without rt2. No path has rt2 now.
+	p3 := makeVPNPath(t, pb, []bgp.ExtendedCommunityInterface{rt1}, "10.3.0.0/24")
+	d.knownPathList = []*Path{p3}
+	idx.update(d, p3, p2)
+	assert.Equal(t, []*destination{d}, idx.destinations(rt1))
+	assert.Empty(t, idx.destinations(rt2))
+	assert.Len(t, idx.rts, 1)
 }
 
 // Only Route Targets are indexed. A Route Origin, or an all-zero extended
 // community, uses the same Go type as a two-octet AS Route Target but has a
-// different sub-type, so it must not get a bucket.
-func TestVPNPathIndexIgnoresNonRouteTargets(t *testing.T) {
+// different sub-type, so it must not get a set.
+func TestVPNRTIndexIgnoresNonRouteTargets(t *testing.T) {
 	pi := &PeerInfo{}
 	rt := bgp.NewTwoOctetAsSpecificExtended(bgp.EC_SUBTYPE_ROUTE_TARGET, 65000, 1, true)
 	origin := bgp.NewTwoOctetAsSpecificExtended(bgp.EC_SUBTYPE_ROUTE_ORIGIN, 65000, 1, true)
 	zero := bgp.NewTwoOctetAsSpecificExtended(0, 0, 0, true)
+	nonTransitive := bgp.NewTwoOctetAsSpecificExtended(bgp.EC_SUBTYPE_ROUTE_TARGET, 65000, 1, false)
 
-	p := makeVPNPath(t, pi, []bgp.ExtendedCommunityInterface{rt, origin, zero}, "10.6.0.0/24")
+	p := makeVPNPath(t, pi, []bgp.ExtendedCommunityInterface{rt, origin, zero, nonTransitive}, "10.6.0.0/24")
+	d := newDestination(p.GetNlri(), 0, p)
 
-	idx := NewVPNPathIndex()
-	idx.RegisterPath(p)
-	assert.Equal(t, []*Path{p}, idx.GetPathsByRT(rt))
-	assert.Empty(t, idx.GetPathsByRT(origin))
-	assert.Empty(t, idx.GetPathsByRT(zero))
+	idx := newVPNRTIndex()
+	idx.update(d, p, nil)
+	assert.Equal(t, []*destination{d}, idx.destinations(rt))
+	assert.Empty(t, idx.destinations(origin))
+	assert.Empty(t, idx.destinations(zero))
+	assert.Empty(t, idx.destinations(nonTransitive))
 	assert.Len(t, idx.rts, 1)
 
-	idx.UnregisterPath(p)
+	d.knownPathList = nil
+	idx.update(d, vpnWithdrawal(p), p)
 	assert.Empty(t, idx.rts)
 }
 
-func TestVPNPathIndexNilInputs(t *testing.T) {
-	var nilIdx *VPNPathIndex
+func TestVPNRTIndexNilInputs(t *testing.T) {
+	var nilIdx *vpnRTIndex
 	// All methods must be no-ops on a nil receiver.
-	nilIdx.RegisterPath(nil)
-	nilIdx.UnregisterPath(nil)
-	assert.Nil(t, nilIdx.GetPathsByRT(nil))
-
-	// Non-nil index, nil / withdraw paths must not be indexed.
-	idx := NewVPNPathIndex()
-	idx.RegisterPath(nil)
-
-	pi := &PeerInfo{}
-	rt1, _ := bgp.ParseRouteTarget("65000:1")
-	withdraw := makeVPNPath(t, pi, []bgp.ExtendedCommunityInterface{rt1}, "10.4.0.0/24").Clone(true)
-	idx.RegisterPath(withdraw)
-	assert.Empty(t, idx.GetPathsByRT(nil))
+	nilIdx.update(nil, nil, nil)
+	assert.Nil(t, nilIdx.destinations(nil))
 }
 
-// TestVPNPathIndexCloneUnregister verifies that unregistering a clone of a registered
-// path correctly removes it. With pointer-based keys this would be a silent no-op,
-// leaving a dangling entry. With vpnPathKey it must succeed.
-func TestVPNPathIndexCloneUnregister(t *testing.T) {
-	pi := &PeerInfo{}
-	rt1, _ := bgp.ParseRouteTarget("65000:1")
-
-	original := makeVPNPath(t, pi, []bgp.ExtendedCommunityInterface{rt1}, "10.5.0.0/24")
-
-	idx := NewVPNPathIndex()
-	idx.RegisterPath(original)
-	assert.Len(t, idx.GetPathsByRT(rt1), 1)
-
-	// Clone(false) produces a new *Path with the same NLRI and pathID but a different address.
-	clone := original.Clone(false)
-	assert.NotSame(t, original, clone, "clone must be a distinct pointer")
-
-	idx.UnregisterPath(clone)
-	assert.Empty(t, idx.GetPathsByRT(rt1), "unregistering a clone must remove the original entry")
-}
-
-func TestVPNPathIndexConcurrent(t *testing.T) {
+func TestVPNRTIndexConcurrent(t *testing.T) {
 	pi := &PeerInfo{}
 	rt1, _ := bgp.ParseRouteTarget("65000:1")
 	rt2, _ := bgp.ParseRouteTarget("65000:2")
 
-	idx := NewVPNPathIndex()
+	idx := newVPNRTIndex()
 
 	const goroutines = 20
 	const iters = 200
 
 	var wg sync.WaitGroup
 
-	// Concurrent writers: each goroutine registers then unregisters its own paths.
+	// Concurrent writers: each goroutine adds and removes its own
+	// destinations. The destinations have no paths left, so a withdrawal
+	// removes them from the sets.
 	for i := range goroutines {
 		wg.Add(1)
 		go func(i int) {
 			defer wg.Done()
-			// Unique prefixes per goroutine to avoid pointer aliasing between goroutines.
 			p1 := makeVPNPath(t, pi, []bgp.ExtendedCommunityInterface{rt1},
 				"10."+strconv.Itoa(i)+".1.0/24")
 			p2 := makeVPNPath(t, pi, []bgp.ExtendedCommunityInterface{rt2},
 				"10."+strconv.Itoa(i)+".2.0/24")
+			d1 := newDestination(p1.GetNlri(), 0)
+			d2 := newDestination(p2.GetNlri(), 0)
+			w1, w2 := vpnWithdrawal(p1), vpnWithdrawal(p2)
 			for range iters {
-				idx.RegisterPath(p1)
-				idx.RegisterPath(p2)
-				idx.UnregisterPath(p1)
-				idx.UnregisterPath(p2)
+				idx.update(d1, p1, nil)
+				idx.update(d2, p2, nil)
+				idx.update(d1, w1, p1)
+				idx.update(d2, w2, p2)
 			}
 		}(i)
 	}
@@ -696,11 +801,12 @@ func TestVPNPathIndexConcurrent(t *testing.T) {
 		go func() {
 			defer wg.Done()
 			for range iters {
-				_ = idx.GetPathsByRT(rt1)
-				_ = idx.GetPathsByRT(nil)
+				_ = idx.destinations(rt1)
+				_ = idx.destinations(nil)
 			}
 		}()
 	}
 
 	wg.Wait()
+	assert.Empty(t, idx.rts)
 }

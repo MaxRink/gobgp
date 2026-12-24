@@ -132,6 +132,45 @@ func TestPathPrependAsnToExistingSeqAttr(t *testing.T) {
 	assert.Equal([]uint32{65000, 65001, 65002, 65003, 65004, 65005, 0, 0, 0}, p.GetAsSeqList())
 }
 
+func TestPathPrependAsnToFullSegment(t *testing.T) {
+	peer := PathCreatePeer()
+	nexthop, _ := bgp.NewPathAttributeNextHop(netip.MustParseAddr("192.168.50.1"))
+	nlri, _ := bgp.NewIPAddrPrefix(netip.MustParsePrefix("10.10.10.0/24"))
+	newPath := func(n int) *Path {
+		asns := make([]uint32, n)
+		for i := range asns {
+			asns[i] = 65001
+		}
+		aspath := bgp.NewPathAttributeAsPath([]bgp.AsPathParamInterface{
+			bgp.NewAs4PathParam(bgp.BGP_ASPATH_ATTR_TYPE_SEQ, asns),
+		})
+		attrs := []bgp.PathAttributeInterface{bgp.NewPathAttributeOrigin(0), aspath, nexthop}
+		return NewPath(bgp.RF_IPv4_UC, peer[0], bgp.PathNLRI{NLRI: nlri}, false, attrs, time.Now(), false)
+	}
+
+	for _, tc := range []struct {
+		have   int
+		repeat uint8
+		first  int
+		second int
+	}{
+		{have: 250, repeat: 10, first: 5, second: 255},
+		{have: 255, repeat: 255, first: 255, second: 255},
+		{have: 300, repeat: 1, first: 1, second: 300},
+	} {
+		p := newPath(tc.have)
+		p.PrependAsn(65000, tc.repeat, false)
+		segs := p.GetAsPath().Value
+		require.Len(t, segs, 2, "have %d repeat %d", tc.have, tc.repeat)
+		assert.Len(t, segs[0].GetAS(), tc.first)
+		assert.Len(t, segs[1].GetAS(), tc.second)
+		for _, as := range segs[0].GetAS() {
+			assert.Equal(t, uint32(65000), as)
+		}
+		assert.Equal(t, tc.have+int(tc.repeat), len(p.GetAsSeqList()))
+	}
+}
+
 func TestPathPrependAsnToNewAsPathAttr(t *testing.T) {
 	assert := assert.New(t)
 	origin := bgp.NewPathAttributeOrigin(0)
@@ -912,6 +951,70 @@ func TestNlriToPrefix(t *testing.T) {
 	}
 }
 
+// An attribute that is deleted and then set again on the same path must be
+// returned again by getPathAttr and GetPathAttrs, with the new value.
+func TestSetPathAttrAfterDelete(t *testing.T) {
+	oldRT := bgp.NewTwoOctetAsSpecificExtended(bgp.EC_SUBTYPE_ROUTE_TARGET, 65000, 100, true)
+	newRT := bgp.NewTwoOctetAsSpecificExtended(bgp.EC_SUBTYPE_ROUTE_TARGET, 65000, 200, true)
+	newPath := func() *Path {
+		nlri, _ := bgp.NewIPAddrPrefix(netip.MustParsePrefix("198.18.20.0/24"))
+		nh, _ := bgp.NewPathAttributeNextHop(netip.MustParseAddr("192.0.2.1"))
+		return NewPath(bgp.RF_IPv4_UC, nil, bgp.PathNLRI{NLRI: nlri}, false, []bgp.PathAttributeInterface{
+			bgp.NewPathAttributeOrigin(0),
+			nh,
+			bgp.NewPathAttributeExtendedCommunities([]bgp.ExtendedCommunityInterface{oldRT}),
+		}, time.Now(), false)
+	}
+	for _, tt := range []struct {
+		name string
+		path func() *Path
+	}{
+		{"path", newPath},
+		{"clone", func() *Path { return newPath().Clone(false) }},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			p := tt.path()
+			p.SetExtCommunities(nil, true)
+			p.SetExtCommunities(nil, true)
+			assert.Empty(t, p.GetExtCommunities())
+
+			p.SetExtCommunities([]bgp.ExtendedCommunityInterface{newRT}, false)
+			assert.Equal(t, []bgp.ExtendedCommunityInterface{newRT}, p.GetExtCommunities())
+			var got []bgp.ExtendedCommunityInterface
+			for _, a := range p.GetPathAttrs() {
+				if e, ok := a.(*bgp.PathAttributeExtendedCommunities); ok {
+					got = append(got, e.Value...)
+				}
+			}
+			assert.Equal(t, []bgp.ExtendedCommunityInterface{newRT}, got)
+		})
+	}
+}
+
+// When every extended community of a VRF path is a route target,
+// stripRouteTargets in ToGlobal deletes the attribute and SetExtCommunities
+// sets it again; the VPN path must carry exactly the VRF's export route targets.
+func TestToGlobalPeerRouteTargetsOnly(t *testing.T) {
+	peerRT := bgp.NewTwoOctetAsSpecificExtended(bgp.EC_SUBTYPE_ROUTE_TARGET, 65000, 200, true)
+	exportRT := bgp.NewTwoOctetAsSpecificExtended(bgp.EC_SUBTYPE_ROUTE_TARGET, 65000, 100, true)
+	vrf := &Vrf{
+		Name:     "red",
+		Rd:       bgp.NewRouteDistinguisherTwoOctetAS(65000, 100),
+		ExportRt: []bgp.ExtendedCommunityInterface{exportRT},
+	}
+	nlri, _ := bgp.NewIPAddrPrefix(netip.MustParsePrefix("198.18.20.0/24"))
+	nh, _ := bgp.NewPathAttributeNextHop(netip.MustParseAddr("192.0.2.1"))
+	p := NewPath(bgp.RF_IPv4_UC, nil, bgp.PathNLRI{NLRI: nlri}, false, []bgp.PathAttributeInterface{
+		bgp.NewPathAttributeOrigin(0),
+		nh,
+		bgp.NewPathAttributeExtendedCommunities([]bgp.ExtendedCommunityInterface{peerRT}),
+	}, time.Now(), false)
+
+	g := p.ToGlobal(vrf)
+	assert.Equal(t, []bgp.ExtendedCommunityInterface{exportRT}, g.GetRouteTargets())
+	assert.Equal(t, []bgp.ExtendedCommunityInterface{exportRT}, g.GetExtCommunities())
+}
+
 // Two VRFs with the same prefix give two VPN routes that differ only in the
 // RD. After ToGlobalPath, their destination keys have to differ too.
 // Otherwise one hides the other wherever the key is used, for example when
@@ -945,4 +1048,259 @@ func TestToGlobalPathKeepsRDInKey(t *testing.T) {
 		}
 	}
 	assert.Equal(t, 2, n, "both routes must be in the UPDATE")
+}
+
+// RFC 7311 3.3 disables AIGP by default on an eBGP session that is not a
+// confederation one, and gobgp has no knob to enable it, so the attribute
+// is neither sent on nor passed along from such a session.
+func TestUpdatePathAttrsAigp(t *testing.T) {
+	global := &oc.Global{
+		Config:        oc.GlobalConfig{As: 65000, RouterId: netip.MustParseAddr("10.0.0.1")},
+		Confederation: oc.Confederation{Config: oc.ConfederationConfig{MemberAsList: []uint32{65001}}},
+	}
+
+	internal := &PeerInfo{
+		AS:       65000,
+		LocalAS:  65000,
+		PeerType: oc.PEER_TYPE_INTERNAL,
+		ID:       netip.MustParseAddr("10.0.0.2"),
+		Address:  netip.MustParseAddr("10.0.0.2"),
+	}
+	confed := &PeerInfo{
+		AS:            65001,
+		LocalAS:       65000,
+		PeerType:      oc.PEER_TYPE_EXTERNAL,
+		Confederation: true,
+		ID:            netip.MustParseAddr("10.0.0.3"),
+		Address:       netip.MustParseAddr("10.0.0.3"),
+	}
+	external := &PeerInfo{
+		AS:       65100,
+		LocalAS:  65000,
+		PeerType: oc.PEER_TYPE_EXTERNAL,
+		ID:       netip.MustParseAddr("10.0.0.4"),
+		Address:  netip.MustParseAddr("10.0.0.4"),
+	}
+	local := &PeerInfo{}
+
+	for _, tt := range []struct {
+		name   string
+		source *PeerInfo
+		info   *PeerInfo
+		want   bool
+	}{
+		{"local to internal", local, internal, true},
+		{"local to confederation", local, confed, true},
+		{"local to external", local, external, false},
+		{"internal to internal", internal, internal, true},
+		{"internal to confederation", internal, confed, true},
+		{"internal to external", internal, external, false},
+		{"confederation to internal", confed, internal, true},
+		{"external to internal", external, internal, false},
+		{"external to confederation", external, confed, false},
+		{"external to external", external, external, false},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			nlri, _ := bgp.NewIPAddrPrefix(netip.MustParsePrefix("10.10.0.0/24"))
+			nexthop, _ := bgp.NewPathAttributeNextHop(netip.MustParseAddr("192.0.2.1"))
+			attrs := []bgp.PathAttributeInterface{
+				bgp.NewPathAttributeOrigin(bgp.BGP_ORIGIN_ATTR_TYPE_IGP),
+				bgp.NewPathAttributeAsPath(nil),
+				nexthop,
+				bgp.NewPathAttributeAigp([]bgp.AigpTLVInterface{bgp.NewAigpTLVIgpMetric(0)}),
+			}
+			path := NewPath(bgp.RF_IPv4_UC, tt.source, bgp.PathNLRI{NLRI: nlri}, false, attrs, time.Now(), false)
+			updated := UpdatePathAttrs(logger, global, tt.info, path)
+
+			assert.Equal(t, tt.want, updated.getPathAttr(bgp.BGP_ATTR_TYPE_AIGP) != nil)
+		})
+	}
+}
+
+func TestUpdatePathAttrsUnknownPartial(t *testing.T) {
+	global := &oc.Global{
+		Config: oc.GlobalConfig{As: 65000, RouterId: netip.MustParseAddr("10.0.0.1")},
+	}
+	external := &PeerInfo{
+		AS:       65100,
+		LocalAS:  65000,
+		PeerType: oc.PEER_TYPE_EXTERNAL,
+		ID:       netip.MustParseAddr("10.0.0.4"),
+		Address:  netip.MustParseAddr("10.0.0.4"),
+	}
+	internal := &PeerInfo{
+		AS:       65000,
+		LocalAS:  65000,
+		PeerType: oc.PEER_TYPE_INTERNAL,
+		ID:       netip.MustParseAddr("10.0.0.2"),
+		Address:  netip.MustParseAddr("10.0.0.2"),
+	}
+	rsClient := &PeerInfo{
+		AS:                65200,
+		LocalAS:           65000,
+		PeerType:          oc.PEER_TYPE_EXTERNAL,
+		RouteServerClient: true,
+		ID:                netip.MustParseAddr("10.0.0.5"),
+		Address:           netip.MustParseAddr("10.0.0.5"),
+	}
+	local := &PeerInfo{}
+
+	const (
+		optTrans    = bgp.BGP_ATTR_FLAG_OPTIONAL | bgp.BGP_ATTR_FLAG_TRANSITIVE
+		optTransPar = optTrans | bgp.BGP_ATTR_FLAG_PARTIAL
+	)
+	typ := bgp.BGPAttrType(240)
+
+	for _, tt := range []struct {
+		name   string
+		source *PeerInfo
+		info   *PeerInfo
+		flags  bgp.BGPAttrFlag
+		want   bgp.BGPAttrFlag
+		remove bool
+	}{
+		{"received transitive", external, internal, optTrans, optTransPar, false},
+		{"received transitive extended length", external, internal, optTrans | bgp.BGP_ATTR_FLAG_EXTENDED_LENGTH, optTransPar | bgp.BGP_ATTR_FLAG_EXTENDED_LENGTH, false},
+		{"received partial", external, internal, optTransPar, optTransPar, false},
+		{"local transitive", local, external, optTrans, optTrans, false},
+		{"route server client", external, rsClient, optTrans, optTrans, false},
+		{"received non-transitive", external, internal, bgp.BGP_ATTR_FLAG_OPTIONAL, 0, true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			nlri, _ := bgp.NewIPAddrPrefix(netip.MustParsePrefix("10.10.0.0/24"))
+			nexthop, _ := bgp.NewPathAttributeNextHop(netip.MustParseAddr("192.0.2.1"))
+			unknown := bgp.NewPathAttributeUnknown(tt.flags, typ, []byte{1, 2, 3, 4})
+			attrs := []bgp.PathAttributeInterface{
+				bgp.NewPathAttributeOrigin(bgp.BGP_ORIGIN_ATTR_TYPE_IGP),
+				bgp.NewPathAttributeAsPath(nil),
+				nexthop,
+				unknown,
+			}
+			path := NewPath(bgp.RF_IPv4_UC, tt.source, bgp.PathNLRI{NLRI: nlri}, false, attrs, time.Now(), false)
+			updated := UpdatePathAttrs(logger, global, tt.info, path)
+
+			a := updated.getPathAttr(typ)
+			if tt.remove {
+				assert.Nil(t, a)
+				return
+			}
+			require.NotNil(t, a)
+			assert.Equal(t, tt.want, a.GetFlags())
+			assert.Equal(t, []byte{1, 2, 3, 4}, a.(*bgp.PathAttributeUnknown).Value)
+
+			// The attribute of the original path must not change.
+			assert.Equal(t, tt.flags, unknown.GetFlags())
+			assert.Equal(t, tt.flags, path.getPathAttr(typ).GetFlags())
+		})
+	}
+}
+
+func TestUpdatePathAttrsReflectToNonClient(t *testing.T) {
+	global := &oc.Global{Config: oc.GlobalConfig{As: 65000, RouterId: netip.MustParseAddr("10.0.0.1")}}
+	clusterID := netip.MustParseAddr("10.0.0.100")
+
+	client := &PeerInfo{
+		AS:                      65000,
+		LocalAS:                 65000,
+		PeerType:                oc.PEER_TYPE_INTERNAL,
+		ID:                      netip.MustParseAddr("10.0.0.2"),
+		Address:                 netip.MustParseAddr("10.0.0.2"),
+		RouteReflectorClient:    true,
+		RouteReflectorClusterID: clusterID,
+	}
+	nonClient := &PeerInfo{
+		AS:       65000,
+		LocalAS:  65000,
+		PeerType: oc.PEER_TYPE_INTERNAL,
+		ID:       netip.MustParseAddr("10.0.0.3"),
+		Address:  netip.MustParseAddr("10.0.0.3"),
+	}
+	external := &PeerInfo{
+		AS:       65100,
+		LocalAS:  65000,
+		PeerType: oc.PEER_TYPE_EXTERNAL,
+		ID:       netip.MustParseAddr("10.0.0.4"),
+		Address:  netip.MustParseAddr("10.0.0.4"),
+	}
+
+	newPath := func(source *PeerInfo, extra ...bgp.PathAttributeInterface) *Path {
+		nlri, _ := bgp.NewIPAddrPrefix(netip.MustParsePrefix("10.10.0.0/24"))
+		nexthop, _ := bgp.NewPathAttributeNextHop(netip.MustParseAddr("192.0.2.1"))
+		attrs := append([]bgp.PathAttributeInterface{
+			bgp.NewPathAttributeOrigin(bgp.BGP_ORIGIN_ATTR_TYPE_IGP),
+			bgp.NewPathAttributeAsPath(nil),
+			nexthop,
+		}, extra...)
+		return NewPath(bgp.RF_IPv4_UC, source, bgp.PathNLRI{NLRI: nlri}, false, attrs, time.Now(), false)
+	}
+
+	t.Run("from a client", func(t *testing.T) {
+		updated := UpdatePathAttrs(logger, global, nonClient, newPath(client))
+		assert.Equal(t, client.ID, updated.GetOriginatorID())
+		assert.Equal(t, []netip.Addr{clusterID}, updated.GetClusterList())
+	})
+
+	t.Run("from a client that reflected it", func(t *testing.T) {
+		originator, _ := bgp.NewPathAttributeOriginatorId(netip.MustParseAddr("10.0.0.5"))
+		list, _ := bgp.NewPathAttributeClusterList([]netip.Addr{netip.MustParseAddr("10.0.0.200")})
+		updated := UpdatePathAttrs(logger, global, nonClient, newPath(client, originator, list))
+		assert.Equal(t, netip.MustParseAddr("10.0.0.5"), updated.GetOriginatorID())
+		assert.Equal(t, []netip.Addr{clusterID, netip.MustParseAddr("10.0.0.200")}, updated.GetClusterList())
+	})
+
+	t.Run("from an external peer", func(t *testing.T) {
+		updated := UpdatePathAttrs(logger, global, nonClient, newPath(external))
+		assert.False(t, updated.GetOriginatorID().IsValid())
+		assert.Empty(t, updated.GetClusterList())
+	})
+}
+
+// A PeerInfo built without the config defaults has no cluster ID. The
+// router ID is used then, and nothing panics.
+func TestUpdatePathAttrsClusterIDDefaultsToRouterID(t *testing.T) {
+	routerID := netip.MustParseAddr("10.0.0.1")
+	global := &oc.Global{Config: oc.GlobalConfig{As: 65000, RouterId: routerID}}
+
+	client := &PeerInfo{
+		AS:                   65000,
+		LocalAS:              65000,
+		PeerType:             oc.PEER_TYPE_INTERNAL,
+		ID:                   netip.MustParseAddr("10.0.0.2"),
+		Address:              netip.MustParseAddr("10.0.0.2"),
+		RouteReflectorClient: true,
+	}
+	nonClient := &PeerInfo{
+		AS:       65000,
+		LocalAS:  65000,
+		PeerType: oc.PEER_TYPE_INTERNAL,
+		ID:       netip.MustParseAddr("10.0.0.3"),
+		Address:  netip.MustParseAddr("10.0.0.3"),
+	}
+
+	newPath := func(source *PeerInfo, extra ...bgp.PathAttributeInterface) *Path {
+		nlri, _ := bgp.NewIPAddrPrefix(netip.MustParsePrefix("10.10.0.0/24"))
+		nexthop, _ := bgp.NewPathAttributeNextHop(netip.MustParseAddr("192.0.2.1"))
+		attrs := append([]bgp.PathAttributeInterface{
+			bgp.NewPathAttributeOrigin(bgp.BGP_ORIGIN_ATTR_TYPE_IGP),
+			bgp.NewPathAttributeAsPath(nil),
+			nexthop,
+		}, extra...)
+		return NewPath(bgp.RF_IPv4_UC, source, bgp.PathNLRI{NLRI: nlri}, false, attrs, time.Now(), false)
+	}
+
+	t.Run("to a client", func(t *testing.T) {
+		updated := UpdatePathAttrs(logger, global, client, newPath(nonClient))
+		assert.Equal(t, []netip.Addr{routerID}, updated.GetClusterList())
+	})
+
+	t.Run("to a non-client from a client", func(t *testing.T) {
+		updated := UpdatePathAttrs(logger, global, nonClient, newPath(client))
+		assert.Equal(t, []netip.Addr{routerID}, updated.GetClusterList())
+	})
+
+	t.Run("prepends to an existing list", func(t *testing.T) {
+		list, _ := bgp.NewPathAttributeClusterList([]netip.Addr{netip.MustParseAddr("10.0.0.200")})
+		updated := UpdatePathAttrs(logger, global, client, newPath(nonClient, list))
+		assert.Equal(t, []netip.Addr{routerID, netip.MustParseAddr("10.0.0.200")}, updated.GetClusterList())
+	})
 }

@@ -19,6 +19,7 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"math/bits"
 	"net"
 	"net/netip"
 	"slices"
@@ -26,6 +27,8 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/osrg/gobgp/v4/internal/pkg/debuglog"
+	"github.com/osrg/gobgp/v4/internal/pkg/gr"
 	"github.com/osrg/gobgp/v4/internal/pkg/table"
 	"github.com/osrg/gobgp/v4/pkg/config/oc"
 	"github.com/osrg/gobgp/v4/pkg/packet/bgp"
@@ -57,7 +60,7 @@ func (pg *peerGroup) DeleteDynamicNeighbor(prefix string) {
 
 func newDynamicPeer(g *oc.Global, neighborAddress string, pg *oc.PeerGroup, loc *table.TableManager, policy *table.RoutingPolicy, logger *slog.Logger) *peer {
 	if pg.TcpAo.Config.Keychain != "" {
-		logger.Debug("TCP-AO dynamic neighbors are not supported",
+		debuglog.Log(logger, "TCP-AO dynamic neighbors are not supported",
 			slog.String("Topic", "Peer"),
 			slog.String("Key", neighborAddress))
 		return nil
@@ -71,14 +74,14 @@ func newDynamicPeer(g *oc.Global, neighborAddress string, pg *oc.PeerGroup, loc 
 		},
 	}
 	if err := oc.OverwriteNeighborConfigWithPeerGroup(&conf, pg); err != nil {
-		logger.Debug("Can't overwrite neighbor config",
+		debuglog.Log(logger, "Can't overwrite neighbor config",
 			slog.String("Topic", "Peer"),
 			slog.String("Key", neighborAddress),
 			slog.String("Error", err.Error()))
 		return nil
 	}
 	if err := oc.SetDefaultNeighborConfigValues(&conf, pg, g); err != nil {
-		logger.Debug("Can't set default config",
+		debuglog.Log(logger, "Can't set default config",
 			slog.String("Topic", "Peer"),
 			slog.String("Key", neighborAddress),
 			slog.String("Error", err.Error()))
@@ -93,14 +96,89 @@ func newDynamicPeer(g *oc.Global, neighborAddress string, pg *oc.PeerGroup, loc 
 	return newPeer(g, &conf, bgp.BGP_FSM_ACTIVE, loc, policy, nil, logger)
 }
 
-// pathIDSet is the set of add-path local identifiers advertised for a destination.
-// Values of this type are stored in peer.sentPaths and MUST only be accessed
-// under the propagation bucket lock for the corresponding prefix.
-type pathIDSet map[uint32]struct{}
+// pathIDSet is the set of path identifiers advertised for a destination
+// to a peer with ADD-PATH. A destination in the RIB never gives local ID
+// 0 to a path, so a peer with ADD-PATH does not get ID 0.
+//
+// peer.sentPaths stores a *pathIDSet for each destination sent to the
+// peer. A peer without ADD-PATH sends only ID 0, so the value is nil. For
+// a peer with ADD-PATH, a pathIDSet is allocated when the first ID is
+// sent.
+//
+// IDs below 64 are kept as bits of the bits field, and ids holds only IDs
+// from 64. A destination gives the smallest free local ID to a new path,
+// so ids is used only when a destination has 64 or more paths.
+//
+// Values of this type MUST only be accessed with peer.routeRefreshInProgress
+// held for writing, or with it held for reading and the propagation bucket
+// lock of the destination held. For a peer attached to a VRF, several VPN
+// destinations that differ only in the RD share one entry, and
+// propagateBucket gives all of them the same bucket.
+type pathIDSet struct {
+	bits uint64
+	ids  []uint32
+}
+
+func newPathIDSet(ids ...uint32) *pathIDSet {
+	s := &pathIDSet{}
+	for _, id := range ids {
+		s.add(id)
+	}
+	return s
+}
+
+func (s *pathIDSet) len() int {
+	if s == nil {
+		return 1
+	}
+	return bits.OnesCount64(s.bits) + len(s.ids)
+}
+
+func (s *pathIDSet) has(id uint32) bool {
+	if s == nil {
+		return id == 0
+	}
+	if id < 64 {
+		return s.bits&(1<<id) != 0
+	}
+	return slices.Contains(s.ids, id)
+}
+
+// add adds id to a non-nil set. It returns false if id is already in it.
+func (s *pathIDSet) add(id uint32) bool {
+	if s.has(id) {
+		return false
+	}
+	if id < 64 {
+		s.bits |= 1 << id
+	} else {
+		s.ids = append(s.ids, id)
+	}
+	return true
+}
+
+// remove removes id from a non-nil set. It returns false if id is not in it.
+func (s *pathIDSet) remove(id uint32) bool {
+	if !s.has(id) {
+		return false
+	}
+	if id < 64 {
+		s.bits &^= 1 << id
+		return true
+	}
+	i := slices.Index(s.ids, id)
+	last := len(s.ids) - 1
+	s.ids[i] = s.ids[last]
+	s.ids = s.ids[:last]
+	return true
+}
 
 type peer struct {
 	tableId string
 	fsm     *fsm
+	// Policy IDs are updated with assignments under the server lock.
+	importPolicyID string
+	exportPolicyID string
 	// configuredConf is the neighbor configuration as the caller passed it,
 	// before SetDefaultNeighborConfigValues merged the peer group, the global
 	// configuration and the derived values into it. updatePeerGroup merges
@@ -114,20 +192,26 @@ type peer struct {
 	localRib          *table.TableManager
 	peerInfo          atomic.Pointer[table.PeerInfo]
 	prefixLimitWarned map[bgp.Family]bool // protected by fsm.lock
-	// map[table.PathDestLocalKey]pathIDSet, with inner pathIDSets protected
+	// map[table.PathDestLocalKey]*pathIDSet, with inner pathIDSets protected
 	// by the matching server propagation bucket for the route prefix.
 	// All methods that read or mutate a pathIDSet value (updateRoutes,
-	// getRoutesCount, hasPathAlreadyBeenSent) MUST be called under the
-	// bucket lock for that prefix (sharedData.propagateBucket).
+	// addSentPathID, deleteSentPathID, hasPathAlreadyBeenSent) MUST be
+	// called under the bucket lock for that prefix
+	// (sharedData.propagateBucket).
 	sentPaths sync.Map
 	// map[bgp.Family]*atomic.Int64, number of paths in sentPaths per family.
 	// Keyed by the local family (RF_IPv4_UC for a VRF peer), as updateRoutes
 	// sees paths after ToLocal().
 	advertisedCount sync.Map
-	// map[table.PathLocalKey]struct{}
-	sendMaxPathFiltered sync.Map
-	llgrEndChs          []chan struct{} // protected by fsm.lock
-	longLivedRunning    atomic.Bool
+	// grHelper keeps the graceful restart of the peer. grMu protects it and
+	// the timers that run for it. grMu is held only around a call to
+	// grHelper and the Stop or AfterFunc of a timer. No other lock is
+	// taken, no route is changed, and no mgmtOperation is queued while it
+	// is held.
+	grMu           sync.Mutex
+	grHelper       gr.Helper
+	grRestartTimer *time.Timer
+	grLLGRTimers   map[bgp.Family]*time.Timer
 	// Route Target Membership handler after import policy (for constrained VPN distribution).
 	rtmHandler *table.RouteTargetMembershipHandler
 	// Route refresh in progress, during an established session or route refresh, this need to be atomic to avoid out of order updates
@@ -158,6 +242,8 @@ func newPeer(g *oc.Global, conf *oc.Neighbor, state bgp.FSMState, loc *table.Tab
 	} else {
 		peer.tableId = table.GLOBAL_RIB_NAME
 	}
+	peer.importPolicyID = peer.tableId
+	peer.exportPolicyID = peer.tableId
 	rfs, _ := oc.AfiSafis(conf.AfiSafis).ToRfList()
 	peer.adjRibIn = table.NewAdjRib(logger, rfs)
 	peer.rtmHandler = table.NewRouteTargetMembershipHandler()
@@ -178,9 +264,13 @@ func (peer *peer) AS() uint32 {
 	return conf.State.PeerAs
 }
 
-func (peer *peer) ID() string {
+func (peer *peer) neighborAddress() netip.Addr {
 	conf := peer.fsm.pConf.ReadOnly()
-	return conf.State.NeighborAddress.String()
+	return conf.State.NeighborAddress
+}
+
+func (peer *peer) ID() string {
+	return peer.neighborAddress().String()
 }
 
 func (peer *peer) routerID() netip.Addr {
@@ -193,6 +283,26 @@ func (peer *peer) routerID() netip.Addr {
 
 func (peer *peer) TableID() string {
 	return peer.tableId
+}
+
+// updatePolicyIDs resolves assignments only when they change, under the server lock.
+// A regular peer has an assignment when its policy list is non-empty or its
+// default action is explicitly set. Otherwise it uses the global assignment.
+func (peer *peer) updatePolicyIDs() {
+	peer.importPolicyID = peer.tableId
+	peer.exportPolicyID = peer.tableId
+	if peer.isRouteServerClient() {
+		return
+	}
+	id := peer.ID()
+	def, policies, _ := peer.policy.GetPolicyAssignment(id, table.POLICY_DIRECTION_IMPORT)
+	if len(policies) != 0 || def != table.ROUTE_TYPE_NONE {
+		peer.importPolicyID = id
+	}
+	def, policies, _ = peer.policy.GetPolicyAssignment(id, table.POLICY_DIRECTION_EXPORT)
+	if len(policies) != 0 || def != table.ROUTE_TYPE_NONE {
+		peer.exportPolicyID = id
+	}
 }
 
 func (peer *peer) allowAsPathLoopLocal() bool {
@@ -257,19 +367,6 @@ func (peer *peer) getAddPathSendMax(family bgp.Family) uint8 {
 	return 0
 }
 
-func (peer *peer) getRoutesCount(family bgp.Family, dstPrefix string) uint8 {
-	destLocalKey := table.NewPathDestLocalKey(family, dstPrefix)
-	if identifiers, ok := peer.sentPaths.Load(*destLocalKey); ok {
-		count := len(identifiers.(pathIDSet))
-		// the send-max config is uint8, so we need to check for overflow
-		if count > int(^uint8(0)) {
-			return ^uint8(0)
-		}
-		return uint8(count)
-	}
-	return 0
-}
-
 func (peer *peer) advertisedCounter(family bgp.Family) *atomic.Int64 {
 	if c, ok := peer.advertisedCount.Load(family); ok {
 		return c.(*atomic.Int64)
@@ -308,60 +405,75 @@ func (peer *peer) updateRoutes(paths ...*table.Path) {
 		}
 		destLocalKey := path.GetDestLocalKey()
 		pathID := peer.advertisedPathID(path)
-
-		identifiersValue, destExists := peer.sentPaths.Load(destLocalKey)
-		if path.IsWithdraw && destExists {
-			identifiers := identifiersValue.(pathIDSet)
-			if _, ok := identifiers[pathID]; ok {
-				delete(identifiers, pathID)
+		if path.IsWithdraw {
+			if peer.deleteSentPathID(destLocalKey, pathID) {
 				peer.advertisedCounter(path.GetFamily()).Add(-1)
 			}
-			if len(identifiers) == 0 {
-				peer.sentPaths.Delete(destLocalKey)
-			}
-		} else if !path.IsWithdraw {
-			var identifiers pathIDSet
-			if destExists {
-				identifiers = identifiersValue.(pathIDSet)
-			} else {
-				identifiers = make(pathIDSet)
-			}
-			if _, ok := identifiers[pathID]; !ok {
-				identifiers[pathID] = struct{}{}
-				peer.advertisedCounter(path.GetFamily()).Add(1)
-			}
-			if !destExists {
-				// store only the first insert, mutations are inplace
-				peer.sentPaths.Store(destLocalKey, identifiers)
-			}
+		} else if peer.addSentPathID(destLocalKey, pathID) {
+			peer.advertisedCounter(path.GetFamily()).Add(1)
 		}
 	}
 }
 
-func (peer *peer) isPathSendMaxFiltered(path *table.Path) bool {
-	if path == nil {
-		return false
+// addSentPathID adds id to the set of IDs sent for key. It returns false if
+// id is already in the set.
+func (peer *peer) addSentPathID(key table.PathDestLocalKey, id uint32) bool {
+	v, ok := peer.sentPaths.Load(key)
+	if !ok {
+		var s *pathIDSet
+		if id != 0 {
+			s = newPathIDSet(id)
+		}
+		peer.sentPaths.Store(key, s)
+		return true
 	}
-	_, found := peer.sendMaxPathFiltered.Load(path.GetLocalKey())
-	return found
+	s := v.(*pathIDSet)
+	if s == nil {
+		if id == 0 {
+			return false
+		}
+		peer.logStaleSentPath(key, id)
+		peer.sentPaths.Store(key, newPathIDSet(0, id))
+		return true
+	}
+	return s.add(id)
 }
 
-func (peer *peer) setPathSendMaxFiltered(path *table.Path) {
-	if path == nil {
-		return
-	}
-	peer.sendMaxPathFiltered.Store(path.GetLocalKey(), struct{}{})
-}
-
-func (peer *peer) unsetPathSendMaxFiltered(path *table.Path) bool {
-	if path == nil {
+// deleteSentPathID removes id from the set of IDs sent for key, and deletes
+// key when the set is empty. It returns false if id is not in the set.
+func (peer *peer) deleteSentPathID(key table.PathDestLocalKey, id uint32) bool {
+	v, ok := peer.sentPaths.Load(key)
+	if !ok {
 		return false
 	}
-	if _, ok := peer.sendMaxPathFiltered.Load(path.GetLocalKey()); !ok {
+	s := v.(*pathIDSet)
+	if s == nil {
+		if id != 0 {
+			peer.logStaleSentPath(key, id)
+			return false
+		}
+		peer.sentPaths.Delete(key)
+		return true
+	}
+	if !s.remove(id) {
 		return false
 	}
-	peer.sendMaxPathFiltered.Delete(path.GetLocalKey())
+	if s.len() == 0 {
+		peer.sentPaths.Delete(key)
+	}
 	return true
+}
+
+// logStaleSentPath logs a non-zero ID for a key with a nil value. A nil
+// value is stored only without ADD-PATH, and a non-zero ID comes only with
+// ADD-PATH. The ADD-PATH mode changes only with a new session, and the
+// previous session must have cleared sentPaths. So the key was left from a
+// previous session, and what is recorded as sent to the peer is wrong.
+func (peer *peer) logStaleSentPath(key table.PathDestLocalKey, id uint32) {
+	peer.fsm.logger.Error("sent routes of a previous session were not cleared",
+		slog.String("Family", key.Family.String()),
+		slog.String("Prefix", key.Prefix),
+		slog.Uint64("PathID", uint64(id)))
 }
 
 func (peer *peer) hasPathAlreadyBeenSent(path *table.Path) bool {
@@ -373,14 +485,12 @@ func (peer *peer) hasPathAlreadyBeenSent(path *table.Path) bool {
 	if !dstExist {
 		return false
 	}
-	_, pathExist := identifiers.(pathIDSet)[peer.advertisedPathID(path)]
-	return pathExist
+	return identifiers.(*pathIDSet).has(peer.advertisedPathID(path))
 }
 
 func (peer *peer) resetAdvertisedRoutes() {
 	peer.sentPaths.Clear()
 	peer.advertisedCount.Clear()
-	peer.sendMaxPathFiltered.Clear()
 }
 
 func (peer *peer) isDynamicNeighbor() bool {
@@ -395,44 +505,13 @@ func isDynamicNeighborConf(conf *oc.Neighbor) bool {
 
 func (peer *peer) getRtcEORWait() bool {
 	v := peer.fsm.rtcEORWait.Load()
-	peer.fsm.logger.Debug("Get rtcEORWait", slog.Bool("Data", v))
+	debuglog.Log(peer.fsm.logger, "Get rtcEORWait", slog.Bool("Data", v))
 	return v
 }
 
 func (peer *peer) setRtcEORWait(waiting bool) {
 	peer.fsm.rtcEORWait.Store(waiting)
-	peer.fsm.logger.Debug("Set rtcEORWait", slog.Bool("Data", waiting))
-}
-
-// allNegotiatedEORReceived reports whether EOR has been received for all
-// negotiated GR address families. This applies the post-ESTABLISHED check
-// based on State (negotiated capabilities), not Config.
-func (peer *peer) allNegotiatedEORReceived() bool {
-	for _, a := range peer.fsm.pConf.ReadOnly().AfiSafis {
-		if s := a.MpGracefulRestart.State; s.Enabled && s.Received && !s.EndOfRibReceived {
-			return false
-		}
-	}
-	return true
-}
-
-// receivedAllEOR reports whether the restarting speaker has received EOR from
-// this peer for all negotiated GR address families. Per RFC 4724 Section 4.1,
-// a peer that does not advertise GR capability is excluded from the EOR wait.
-// A peer that has GR configured but has not yet reached ESTABLISHED is treated
-// as pending: its EOR has not been received and cannot be skipped.
-func (peer *peer) receivedAllEOR() bool {
-	if peer.fsm.state.Load() != bgp.BGP_FSM_ESTABLISHED {
-		// Session not yet established: if GR is configured for any family,
-		// we must wait -- the peer may still advertise GR capability in its OPEN.
-		for _, a := range peer.fsm.pConf.ReadOnly().AfiSafis {
-			if a.MpGracefulRestart.Config.Enabled {
-				return false
-			}
-		}
-		return true
-	}
-	return peer.allNegotiatedEORReceived()
+	debuglog.Log(peer.fsm.logger, "Set rtcEORWait", slog.Bool("Data", waiting))
 }
 
 func (peer *peer) configuredRFlist() []bgp.Family {
@@ -492,17 +571,6 @@ func classifyFamilies(all, part []bgp.Family) ([]bgp.Family, []bgp.Family) {
 	return a, b
 }
 
-func (peer *peer) forwardingPreservedFamilies() ([]bgp.Family, []bgp.Family) {
-	conf := peer.fsm.pConf.ReadOnly()
-	list := []bgp.Family{}
-	for _, a := range conf.AfiSafis {
-		if s := a.MpGracefulRestart.State; s.Enabled && s.Received {
-			list = append(list, a.State.Family)
-		}
-	}
-	return classifyFamilies(peer.configuredRFlist(), list)
-}
-
 func (peer *peer) llgrFamilies() ([]bgp.Family, []bgp.Family) {
 	conf := peer.fsm.pConf.ReadOnly()
 	list := []bgp.Family{}
@@ -512,6 +580,35 @@ func (peer *peer) llgrFamilies() ([]bgp.Family, []bgp.Family) {
 		}
 	}
 	return classifyFamilies(peer.configuredRFlist(), list)
+}
+
+// grNegotiated returns what the current session negotiated, for the graceful
+// restart of the peer.
+func (peer *peer) grNegotiated() gr.Negotiated {
+	return peer.fsm.grNegotiated()
+}
+
+// grRestarting reports whether the stale routes of some family of the peer
+// are kept for a graceful restart.
+func (peer *peer) grRestarting() bool {
+	peer.grMu.Lock()
+	defer peer.grMu.Unlock()
+	return peer.grHelper.Restarting()
+}
+
+// stopGRTimers stops all the graceful restart timers of the peer. It is
+// called when the peer is deleted.
+func (peer *peer) stopGRTimers() {
+	peer.grMu.Lock()
+	defer peer.grMu.Unlock()
+	if peer.grRestartTimer != nil {
+		peer.grRestartTimer.Stop()
+		peer.grRestartTimer = nil
+	}
+	for f, t := range peer.grLLGRTimers {
+		t.Stop()
+		delete(peer.grLLGRTimers, f)
+	}
 }
 
 // extendedNexthopFamily reports whether the peer advertised the Extended
@@ -544,49 +641,6 @@ func (peer *peer) isLLGREnabledFamily(family bgp.Family) bool {
 	return slices.Contains(fs, family)
 }
 
-func (peer *peer) llgrRestartTime(family bgp.Family) uint32 {
-	conf := peer.fsm.pConf.ReadOnly()
-	for _, a := range conf.AfiSafis {
-		if a.State.Family == family {
-			return a.LongLivedGracefulRestart.State.PeerRestartTime
-		}
-	}
-	return 0
-}
-
-func (peer *peer) llgrRestartTimerStarted(family bgp.Family) {
-	peer.fsm.lock.Lock()
-	defer peer.fsm.lock.Unlock()
-
-	conf := peer.fsm.pConf.ReadCopy()
-	for i, a := range conf.AfiSafis {
-		if a.State.Family == family {
-			conf.AfiSafis[i].MpGracefulRestart.State.Running = false
-			conf.AfiSafis[i].LongLivedGracefulRestart.State.Running = true
-		}
-	}
-	peer.fsm.pConf.Update(&conf)
-}
-
-func (peer *peer) llgrRestartTimerExpired(family bgp.Family) bool {
-	peer.fsm.lock.Lock()
-	defer peer.fsm.lock.Unlock()
-
-	all := true
-	conf := peer.fsm.pConf.ReadCopy()
-	for i, a := range conf.AfiSafis {
-		if a.State.Family == family {
-			conf.AfiSafis[i].LongLivedGracefulRestart.State.PeerRestartTimerExpired = true
-		}
-		s := a.LongLivedGracefulRestart.State
-		if s.Received && !s.PeerRestartTimerExpired {
-			all = false
-		}
-	}
-	peer.fsm.pConf.Update(&conf)
-	return all
-}
-
 func (peer *peer) markLLGRStale(fs []bgp.Family) []*table.Path {
 	return peer.adjRibIn.MarkLLGRStaleOrDrop(fs)
 }
@@ -602,40 +656,13 @@ func (peer *peer) stopDeferralTimer() {
 	peer.fsm.lock.Unlock()
 }
 
-func (peer *peer) stopPeerRestarting() {
-	peer.fsm.lock.Lock()
-	conf := peer.fsm.pConf.ReadCopy()
-	conf.GracefulRestart.State.PeerRestarting = false
-	for i := range conf.AfiSafis {
-		conf.AfiSafis[i].MpGracefulRestart.State.Running = false
-		conf.AfiSafis[i].LongLivedGracefulRestart.State.Running = false
-	}
-	peer.fsm.pConf.Update(&conf)
-
-	for _, ch := range peer.llgrEndChs {
-		close(ch)
-	}
-	peer.llgrEndChs = make([]chan struct{}, 0)
-	peer.fsm.lock.Unlock()
-
-	peer.longLivedRunning.Store(false)
-}
-
 // Returns true if the peer is interested in this path according to BGP RTC
 // (i.e., has advertised the relevant RT).
 func (peer *peer) interestedIn(path *table.Path) bool {
-	if peer.rtmHandler.HasDefaultRouteTarget() {
-		return true
-	}
-	for _, ext := range path.GetRouteTargets() {
-		if peer.rtmHandler.HasRouteTarget(ext) {
-			return true
-		}
-	}
-	return false
+	return peer.rtmHandler.InterestedIn(path)
 }
 
-func (peer *peer) filterPathFromSourcePeer(path, old *table.Path) *table.Path {
+func (peer *peer) filterPathFromSourcePeer(path *table.Path) *table.Path {
 	// Consider 3 peers - A, B, C and prefix P originated by C. Parallel eBGP
 	// sessions exist between A & B, and both have a single session with C.
 	//
@@ -643,49 +670,48 @@ func (peer *peer) filterPathFromSourcePeer(path, old *table.Path) *table.Path {
 	// A, with the following:
 	// peer: [C, B #1, B #2]
 	// path: new best for P facing B
-	// old: old best for P facing C
 	//
 	// Our comparison between peer identifier and path source ID must be router
 	// ID-based (not neighbor address), otherwise we will return early. If we
 	// return early for one of the two sessions facing B
 	// (whichever is not the new best path), we fail to send a withdraw towards
 	// B, and the route is "stuck".
-	// TODO: considerations for RFC6286
-	if peer.routerID() != path.GetSource().ID {
+	//
+	// The router ID alone does not identify a router. RFC 6286 Section 2.1
+	// says "The BGP Identifier is a 4-octet, unsigned, non-zero integer that
+	// should be unique within an AS." Two eBGP peers in different ASes may
+	// use the same router ID, and a path from one of them must still be sent
+	// to the other. The AS is the one the peer sent in its OPEN message, so
+	// the two sessions facing B above still have the same AS and ID.
+	src := path.GetSource()
+	if peer.routerID() != src.ID || peer.AS() != src.AS {
 		return path
 	}
 
-	// Note: Multiple paths having the same prefix could exist the withdrawals
-	// list in the case of Route Server setup with import policies modifying
-	// paths. In such case, gobgp sends duplicated update messages; withdraw
-	// messages for the same prefix.
-	if !peer.isRouteServerClient() {
-		if peer.isRouteReflectorClient() && path.GetFamily() == bgp.RF_RTC_UC {
-			// When the peer is a Route Reflector client and the given path
-			// contains the Route Tartget Membership NLRI, the path should not
-			// be withdrawn in order to signal the client to distribute routes
-			// with the specific RT to Route Reflector.
-			return path
-		} else if !path.IsWithdraw && old != nil && old.GetSource().Address.String() != peer.ID() {
-			// Say, peer A and B advertized same prefix P, and best path
-			// calculation chose a path from B as best. When B withdraws prefix
-			// P, best path calculation chooses the path from A as best. For
-			// peers other than A, this path should be advertised (as implicit
-			// withdrawal). However for A, we should advertise the withdrawal
-			// path. Thing is same when peer A and we advertized prefix P (as
-			// local route), then, we withdraws the prefix.
-			return old.Clone(true)
-		}
+	// The path is not sent back to its source. If the path advertised to the
+	// peer before was another one, the caller withdraws it.
+	if !peer.isRouteServerClient() && peer.isRouteReflectorClient() && path.GetFamily() == bgp.RF_RTC_UC {
+		// When the peer is a Route Reflector client and the given path
+		// contains the Route Tartget Membership NLRI, the path should not
+		// be withdrawn in order to signal the client to distribute routes
+		// with the specific RT to Route Reflector.
+		return path
 	}
-	peer.fsm.logger.Debug("From me, ignore",
+	debuglog.Log(peer.fsm.logger, "From me, ignore",
 		slog.String("Topic", "Peer"),
-		slog.String("Key", peer.ID()),
-		slog.String("Data", path.String()))
+		slog.Any("Key", debuglog.Lazy(peer.neighborAddress())),
+		slog.Any("Data", debuglog.Lazy(path)))
 	return nil
 }
 
 func (peer *peer) sendNotification(msg *bgp.BGPMessage) {
 	nonblockSendChannel(peer.fsm.notification, msg)
+}
+
+// reset passes ResetPeer to the FSM. A reset that is not handled yet makes
+// a new one unnecessary, so the new one is dropped.
+func (peer *peer) reset(communication []byte) {
+	nonblockSendChannel(peer.fsm.resetCh, communication)
 }
 
 // needs to be called under fsm.lock
@@ -803,9 +829,9 @@ func (peer *peer) detectsLoop(path *table.Path, g loopCheckGlobals) bool {
 	// A router that recognizes the ORIGINATOR_ID attribute SHOULD
 	// ignore a route received with its BGP Identifier as the ORIGINATOR_ID.
 	if path.GetOriginatorID() == g.routerID {
-		peer.fsm.logger.Debug("Originator ID is mine, ignore",
-			slog.String("OriginatorID", path.GetOriginatorID().String()),
-			slog.String("Data", path.String()))
+		debuglog.Log(peer.fsm.logger, "Originator ID is mine, ignore",
+			slog.Any("OriginatorID", debuglog.Lazy(path.GetOriginatorID())),
+			slog.Any("Data", debuglog.Lazy(path)))
 		return true
 	}
 
@@ -817,14 +843,55 @@ func (peer *peer) detectsLoop(path *table.Path, g loopCheckGlobals) bool {
 	// If the local CLUSTER_ID is found in the CLUSTER_LIST, the advertisement received SHOULD be ignored.
 	for _, clusterID := range path.GetClusterList() {
 		if _, found := g.clusterIDs[clusterID]; found {
-			peer.fsm.logger.Debug("cluster list path attribute has a local cluster id, ignore",
-				slog.String("ClusterID", clusterID.String()),
-				slog.String("Data", path.String()))
+			debuglog.Log(peer.fsm.logger, "cluster list path attribute has a local cluster id, ignore",
+				slog.Any("ClusterID", debuglog.Lazy(clusterID)),
+				slog.Any("Data", debuglog.Lazy(path)))
 			return true
 		}
 	}
 
 	return false
+}
+
+// hasOwnNexthop reports whether the next hop of the path is the local address
+// of the session.
+//
+// RFC 4271 5.1.3: "A BGP speaker SHALL NOT install a route with itself as the
+// next hop." RFC 4271 uses "install" for the Loc-RIB and the Routing Table,
+// not for the Adj-RIB-In. We read the sentence that way, so the path is
+// rejected like a looped one: it stays in the Adj-RIB-In and is kept out of
+// the Loc-RIB.
+//
+// The local address of the session is the only address we know to be ours,
+// so a next hop of another family than the session is not checked. Like FRR,
+// only the unicast and multicast families are checked. The next hop of the
+// other families is not an address in our routing table.
+//
+// Two instances on one host can use the same address and differ only in the
+// port. The address then does not tell us from the peer, so the check is
+// skipped when the peer has our address.
+func (peer *peer) hasOwnNexthop(path *table.Path, info *table.PeerInfo) bool {
+	if path.IsWithdraw || info == nil || !info.LocalAddress.IsValid() {
+		return false
+	}
+	if f := path.GetFamily(); f != bgp.RF_IPv4_UC && f != bgp.RF_IPv6_UC &&
+		f != bgp.RF_IPv4_MC && f != bgp.RF_IPv6_MC {
+		return false
+	}
+	// The addresses are IPv4-mapped when an IPv4 session is accepted on an
+	// IPv6 socket, and a link-local one has a zone.
+	local := info.LocalAddress.Unmap().WithZone("")
+	if info.Address.Unmap().WithZone("") == local {
+		return false
+	}
+	nexthop := path.GetNexthop()
+	if nexthop.Unmap().WithZone("") != local {
+		return false
+	}
+	debuglog.Log(peer.fsm.logger, "next hop is our own address, ignore",
+		slog.Any("Nexthop", debuglog.Lazy(nexthop)),
+		slog.Any("Data", debuglog.Lazy(path)))
+	return true
 }
 
 // handleUpdate turns an UPDATE into paths to propagate. The second return
@@ -837,7 +904,7 @@ func (peer *peer) handleUpdate(e *fsmMsg, localClusterIDs map[netip.Addr]struct{
 
 	treatAsWithdraw := e.handling == bgp.ERROR_HANDLING_TREAT_AS_WITHDRAW
 
-	peer.fsm.logger.Debug("received update",
+	debuglog.Log(peer.fsm.logger, "received update",
 		slog.Any("nlri", update.NLRI),
 		slog.Any("withdrawals", update.WithdrawnRoutes),
 		slog.Any("path_attributes", update.PathAttributes))
@@ -847,7 +914,8 @@ func (peer *peer) handleUpdate(e *fsmMsg, localClusterIDs map[netip.Addr]struct{
 	conf.Timers.State.UpdateRecvTime = time.Now().Unix()
 	peer.fsm.pConf.Update(&conf)
 	peer.fsm.lock.Unlock()
-	pathList := table.ProcessMessage(m, peer.peerInfo.Load(), e.timestamp, treatAsWithdraw)
+	info := peer.peerInfo.Load()
+	pathList := table.ProcessMessage(m, info, e.timestamp, treatAsWithdraw)
 	if len(pathList) > 0 {
 		paths := make([]*table.Path, 0, len(pathList))
 		eor := []bgp.Family{}
@@ -856,11 +924,11 @@ func (peer *peer) handleUpdate(e *fsmMsg, localClusterIDs map[netip.Addr]struct{
 		for _, path := range pathList {
 			if path.IsEOR() {
 				family := path.GetFamily()
-				peer.fsm.logger.Debug("EOR received", slog.String("AddressFamily", family.String()))
+				debuglog.Log(peer.fsm.logger, "EOR received", slog.Any("AddressFamily", debuglog.Lazy(family)))
 				eor = append(eor, family)
 				continue
 			}
-			if peer.detectsLoop(path, loopGlobals) {
+			if peer.detectsLoop(path, loopGlobals) || peer.hasOwnNexthop(path, info) {
 				path.SetRejected(true)
 				continue
 			}

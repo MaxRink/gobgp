@@ -119,6 +119,35 @@ func Test_MUPInterworkSegmentDiscoveryRouteIPv6(t *testing.T) {
 	assert.Equal(n1, n2)
 }
 
+func Test_MUPUnknownRouteTypeIsDiscarded(t *testing.T) {
+	rd, err := ParseRouteDistinguisher("100:100")
+	require.NoError(t, err)
+	known, err := NewMUPInterworkSegmentDiscoveryRoute(rd, netip.MustParsePrefix("10.10.10.0/24")).Serialize()
+	require.NoError(t, err)
+	// architecture type 2, route type 1
+	unknownArch := append([]byte{2, 0, 1, 10}, make([]byte, 10)...)
+	// architecture type 1, route type 5
+	unknownRoute := append([]byte{MUP_ARCH_TYPE_3GPP_5G, 0, 5, 10}, make([]byte, 10)...)
+
+	value := []byte{0x00, 0x01, SAFI_MUP, 4, 10, 0, 0, 1, 0} // afi, safi, next hop, reserved
+	value = append(value, unknownArch...)
+	value = append(value, known...)
+	value = append(value, unknownRoute...)
+	reach := &PathAttributeMpReachNLRI{}
+	require.NoError(t, reach.DecodeFromBytes(testMpAttr(BGP_ATTR_TYPE_MP_REACH_NLRI, value)))
+	require.Len(t, reach.Value, 1)
+	b, err := reach.Value[0].NLRI.Serialize()
+	require.NoError(t, err)
+	assert.Equal(t, known, b)
+
+	value = []byte{0x00, 0x01, SAFI_MUP} // afi, safi
+	value = append(value, unknownArch...)
+	value = append(value, unknownRoute...)
+	unreach := &PathAttributeMpUnreachNLRI{}
+	require.NoError(t, unreach.DecodeFromBytes(testMpAttr(BGP_ATTR_TYPE_MP_UNREACH_NLRI, value)))
+	assert.Empty(t, unreach.Value)
+}
+
 func Test_MUPDirectSegmentDiscoveryRouteIPv4(t *testing.T) {
 	assert := assert.New(t)
 	rd, _ := ParseRouteDistinguisher("100:100")
@@ -625,6 +654,49 @@ func Test_MUPTLVsMalformed(t *testing.T) {
 	})
 }
 
+func Test_MUPRouteKeyPaddingIsMasked(t *testing.T) {
+	rd, err := ParseRouteDistinguisher("100:100")
+	require.NoError(t, err)
+	sa := netip.MustParseAddr("10.10.10.2")
+	// Wire layout: ArchitectureType(1) + RouteType(2) + Length(1) + RD(8),
+	// so the route type specific fields start at index 12.
+	const route = 4 + 8
+	tests := []struct {
+		name  string
+		n     *MUPNLRI
+		rf    Family
+		index int
+		value byte
+	}{
+		// PrefixLength(1) + Prefix: the third octet of a /20.
+		{"ISD_IPv4", NewMUPInterworkSegmentDiscoveryRoute(rd, netip.MustParsePrefix("10.10.0.0/20")), RF_MUP_IPv4, route + 1 + 2, 0x0a},
+		// PrefixLength(1) + Prefix: the eighth octet of a /60.
+		{"ISD_IPv6", NewMUPInterworkSegmentDiscoveryRoute(rd, netip.MustParsePrefix("2001::/60")), RF_MUP_IPv6, route + 1 + 7, 0x0f},
+		// PrefixLength(1) + Prefix: the third octet of a /20.
+		{"T1ST_IPv4", NewMUPType1SessionTransformedRoute(rd, netip.MustParsePrefix("192.100.0.0/20"), netip.MustParseAddr("0.0.0.100"), 9, netip.MustParseAddr("10.10.10.1"), &sa), RF_MUP_IPv4, route + 1 + 2, 0x0a},
+		// EndpointAddressLength(1) + EndpointAddress(4) + TEID: the
+		// second octet of a 12 bit TEID.
+		{"T2ST_IPv4", NewMUPType2SessionTransformedRoute(rd, 44, netip.MustParseAddr("10.10.10.1"), netip.MustParseAddr("171.192.0.0")), RF_MUP_IPv4, route + 1 + 4 + 1, 0xcf},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			want, err := tt.n.Serialize()
+			require.NoError(t, err)
+			// Set bits of the last octet of the field that its length
+			// does not cover.
+			padded := append([]byte{}, want...)
+			padded[tt.index] = tt.value
+
+			n, err := NLRIFromSlice(tt.rf, padded)
+			require.NoError(t, err)
+			assert.Equal(t, tt.n.String(), n.String())
+			got, err := n.Serialize()
+			require.NoError(t, err)
+			assert.Equal(t, want, got)
+		})
+	}
+}
+
 func Test_MUPNLRILengthOverflow(t *testing.T) {
 	assert := assert.New(t)
 	rd, _ := ParseRouteDistinguisher("100:100")
@@ -635,4 +707,43 @@ func Test_MUPNLRILengthOverflow(t *testing.T) {
 	n := NewMUPType2SessionTransformedRoute(rd, 64, netip.MustParseAddr("10.10.10.1"), netip.MustParseAddr("0.0.0.100"), tlvs...)
 	_, err := n.Serialize()
 	assert.ErrorContains(err, "length mismatch")
+}
+
+func Test_MUPNLRILongerThanRoute(t *testing.T) {
+	rd, err := ParseRouteDistinguisher("100:100")
+	require.NoError(t, err)
+	sa := netip.MustParseAddr("10.10.10.2")
+	tests := []struct {
+		name string
+		n    *MUPNLRI
+		rf   Family
+	}{
+		{"ISD_IPv4", NewMUPInterworkSegmentDiscoveryRoute(rd, netip.MustParsePrefix("10.10.10.0/24")), RF_MUP_IPv4},
+		{"ISD_IPv6", NewMUPInterworkSegmentDiscoveryRoute(rd, netip.MustParsePrefix("2001::/64")), RF_MUP_IPv6},
+		{"DSD_IPv4", NewMUPDirectSegmentDiscoveryRoute(rd, netip.MustParseAddr("10.10.10.1")), RF_MUP_IPv4},
+		{"T1ST_IPv4", NewMUPType1SessionTransformedRoute(rd, netip.MustParsePrefix("192.100.0.0/24"), netip.MustParseAddr("0.0.0.100"), 9, netip.MustParseAddr("10.10.10.1"), &sa), RF_MUP_IPv4},
+		{"T2ST_IPv4", NewMUPType2SessionTransformedRoute(rd, 44, netip.MustParseAddr("10.10.10.1"), netip.MustParseAddr("0.0.1.0")), RF_MUP_IPv4},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			buf, err := tt.n.Serialize()
+			require.NoError(t, err)
+
+			// The route uses all of Length.
+			n, err := NLRIFromSlice(tt.rf, buf)
+			require.NoError(t, err)
+			b, err := n.Serialize()
+			require.NoError(t, err)
+			assert.Equal(t, buf, b)
+
+			// Length covers five octets after the route. The route
+			// decoders that check only a minimum length ignore them,
+			// so the NLRI could not be sent again.
+			long := append([]byte{}, buf...)
+			long[3] += 5
+			long = append(long, 0, 0, 0, 0, 0)
+			_, err = NLRIFromSlice(tt.rf, long)
+			assert.Error(t, err)
+		})
+	}
 }

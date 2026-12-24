@@ -359,6 +359,13 @@ func (s *server) ListPath(r *api.ListPathRequest, stream api.GoBgpService_ListPa
 }
 
 func (s *server) watchEvent(ctx context.Context, r *api.WatchEventRequest, fn func(*api.WatchEventResponse, time.Time)) error {
+	for _, filter := range r.GetTable().GetFilters() {
+		if addr := filter.GetPeerAddress(); addr != "" {
+			if _, err := netip.ParseAddr(addr); err != nil {
+				return status.Errorf(codes.InvalidArgument, "invalid peer address %q in watch filter: %v", addr, err)
+			}
+		}
+	}
 	opts := make([]WatchOption, 0)
 	if r.GetPeer() != nil {
 		opts = append(opts, WatchPeer())
@@ -382,10 +389,16 @@ func (s *server) watchEvent(ctx context.Context, r *api.WatchEventRequest, fn fu
 	if len(opts) == 0 {
 		return status.Errorf(codes.InvalidArgument, "no events to watch")
 	}
+	// The callbacks run one at a time on the goroutine that calls onQueued
+	// before them, so queuedAt is the time of the event they are handling.
+	var queuedAt time.Time
 	simpleSend := func(paths []*api.Path, when time.Time) {
-		fn(&api.WatchEventResponse{Event: &api.WatchEventResponse_Table{Table: &api.WatchEventResponse_TableEvent{Paths: paths}}}, when)
+		fn(&api.WatchEventResponse{Event: &api.WatchEventResponse_Table{Table: &api.WatchEventResponse_TableEvent{
+			Paths:     paths,
+			Timestamp: tspb.New(queuedAt),
+		}}}, when)
 	}
-	err := s.bgpServer.WatchEvent(ctx, WatchEventMessageCallbacks{
+	err := s.bgpServer.watchEventQueued(ctx, WatchEventMessageCallbacks{
 		OnPathUpdate: func(pathList []*apiutil.Path, timestamp time.Time) {
 			paths := make([]*api.Path, 0, r.BatchSize)
 			for _, path := range pathList {
@@ -433,17 +446,20 @@ func (s *server) watchEvent(ctx context.Context, r *api.WatchEventRequest, fn fu
 								NeighborAddress:   apiutil.AddrOrEmpty(p.Conf.NeighborAddress),
 								NeighborInterface: p.Conf.NeighborInterface,
 								PeerGroup:         p.Conf.PeerGroup,
+								Description:       p.Conf.Description,
 							},
 							State: &api.PeerState{
-								PeerAsn:         p.State.PeerASN,
-								LocalAsn:        p.State.LocalASN,
-								NeighborAddress: apiutil.AddrOrEmpty(p.State.NeighborAddress),
-								SessionState:    api.PeerState_SessionState(int(p.State.SessionState) + 1),
-								AdminState:      p.State.AdminState,
-								RouterId:        apiutil.AddrOrEmpty(p.State.RouterID),
-								PeerGroup:       p.State.PeerGroup,
-								RemoteCap:       remoteCaps,
-								LocalCap:        localCaps,
+								PeerAsn:           p.State.PeerASN,
+								LocalAsn:          p.State.LocalASN,
+								NeighborAddress:   apiutil.AddrOrEmpty(p.State.NeighborAddress),
+								SessionState:      api.PeerState_SessionState(int(p.State.SessionState) + 1),
+								AdminState:        p.State.AdminState,
+								RouterId:          apiutil.AddrOrEmpty(p.State.RouterID),
+								PeerGroup:         p.State.PeerGroup,
+								RemoteCap:         remoteCaps,
+								LocalCap:          localCaps,
+								DisconnectReason:  p.State.DisconnectReason,
+								DisconnectMessage: p.State.DisconnectMessage,
 							},
 							Transport: &api.Transport{
 								LocalAddress: apiutil.AddrOrEmpty(p.Transport.LocalAddress),
@@ -455,7 +471,7 @@ func (s *server) watchEvent(ctx context.Context, r *api.WatchEventRequest, fn fu
 				},
 			}, timestamp)
 		},
-	}, opts...)
+	}, func(t time.Time) { queuedAt = t }, opts...)
 	if err != nil {
 		return status.Errorf(codes.Aborted, "failed to watch event: %v", err)
 	}
@@ -572,7 +588,7 @@ func (s *server) AddPath(ctx context.Context, r *api.AddPathRequest) (*api.AddPa
 	if err != nil {
 		return &api.AddPathResponse{}, fmt.Errorf("invalid path: %w", err)
 	}
-	path, err := s.bgpServer.AddPath(apiutil.AddPathRequest{
+	path, err := s.bgpServer.addPath(ctx, apiutil.AddPathRequest{
 		VRFID: r.VrfId,
 		Paths: []*apiutil.Path{p},
 	})
@@ -600,7 +616,7 @@ func (s *server) DeletePath(ctx context.Context, r *api.DeletePathRequest) (*api
 		if len(r.Uuid) > 0 {
 			// Delete locally generated path which has the given UUID
 			id, _ := uuid.FromBytes(r.Uuid)
-			if err := s.bgpServer.DeletePath(apiutil.DeletePathRequest{VRFID: r.VrfId, UUIDs: []uuid.UUID{id}}); err != nil {
+			if err := s.bgpServer.deletePath(ctx, apiutil.DeletePathRequest{VRFID: r.VrfId, UUIDs: []uuid.UUID{id}}); err != nil {
 				return err
 			}
 		} else if len(pathList) == 0 {
@@ -609,11 +625,11 @@ func (s *server) DeletePath(ctx context.Context, r *api.DeletePathRequest) (*api
 			if r.Family != nil {
 				family = bgp.NewFamily(uint16(r.Family.Afi), uint8(r.Family.Safi))
 			}
-			if err := s.bgpServer.DeletePath(apiutil.DeletePathRequest{VRFID: r.VrfId, DeleteAll: true, DeleteFamily: &family}); err != nil {
+			if err := s.bgpServer.deletePath(ctx, apiutil.DeletePathRequest{VRFID: r.VrfId, DeleteAll: true, DeleteFamily: &family}); err != nil {
 				return err
 			}
 		} else {
-			if err := s.bgpServer.DeletePath(apiutil.DeletePathRequest{VRFID: r.VrfId, Paths: pathList}); err != nil {
+			if err := s.bgpServer.deletePath(ctx, apiutil.DeletePathRequest{VRFID: r.VrfId, Paths: pathList}); err != nil {
 				return err
 			}
 		}
@@ -650,7 +666,7 @@ func (s *server) AddPathStream(stream api.GoBgpService_AddPathStreamServer) erro
 				pathList = append(pathList, path)
 			}
 		}
-		err = s.bgpServer.addPathStream(arg.VrfId, pathList)
+		err = s.bgpServer.addPathStream(stream.Context(), arg.VrfId, pathList)
 		if err != nil {
 			return err
 		}
@@ -920,6 +936,7 @@ func newBfdConfigFromAPIStruct(a *api.BfdPeerConfig) (oc.BfdConfig, error) {
 	return oc.BfdConfig{
 		Enabled:                  a.Enabled,
 		Port:                     uint16(a.Port),
+		Multihop:                 a.Multihop,
 		DesiredMinimumTxInterval: a.DesiredMinimumTxInterval,
 		RequiredMinimumReceive:   a.RequiredMinimumReceive,
 		DetectionMultiplier:      uint8(a.DetectionMultiplier),
@@ -971,18 +988,10 @@ func newNeighborFromAPIStruct(a *api.Peer) (*oc.Neighbor, error) {
 			pconf.Config.RemovePrivateAs = oc.REMOVE_PRIVATE_AS_OPTION_REPLACE
 		}
 
+		// The capabilities in State come from the session, and toConfig
+		// builds them again for ListPeer. Do not read them from the
+		// request.
 		if a.State != nil {
-			localCaps, err := apiutil.UnmarshalCapabilities(a.State.LocalCap)
-			if err != nil {
-				return nil, err
-			}
-			remoteCaps, err := apiutil.UnmarshalCapabilities(a.State.RemoteCap)
-			if err != nil {
-				return nil, err
-			}
-			pconf.State.LocalCapabilityList = localCaps
-			pconf.State.RemoteCapabilityList = remoteCaps
-
 			if addr, err := netip.ParseAddr(a.State.RouterId); err == nil {
 				pconf.State.RemoteRouterId = addr
 			}
@@ -1430,15 +1439,7 @@ func newDefinedSetFromApiStruct(a *api.DefinedSet) (table.DefinedSet, error) {
 		}
 		return table.NewPrefixSetFromApiStruct(a.Name, prefixes)
 	case api.DefinedType_DEFINED_TYPE_NEIGHBOR:
-		list := make([]net.IPNet, 0, len(a.List))
-		for _, x := range a.List {
-			_, addr, err := net.ParseCIDR(x)
-			if err != nil {
-				return nil, fmt.Errorf("invalid address or prefix: %s", x)
-			}
-			list = append(list, *addr)
-		}
-		return table.NewNeighborSetFromApiStruct(a.Name, list)
+		return table.NewNeighborSetFromApiStruct(a.Name, a.List)
 	case api.DefinedType_DEFINED_TYPE_AS_PATH:
 		return table.NewAsPathSet(oc.AsPathSet{
 			AsPathSetName: a.Name,
@@ -1853,6 +1854,15 @@ func newAsPathPrependActionFromApiStruct(a *api.AsPrependAction) (*table.AsPathP
 func newNexthopActionFromApiStruct(a *api.NexthopAction) (*table.NexthopAction, error) {
 	if a == nil {
 		return nil, nil
+	}
+	n := 0
+	for _, set := range []bool{a.Self, a.Unchanged, a.PeerAddress, a.Address != ""} {
+		if set {
+			n++
+		}
+	}
+	if n > 1 {
+		return nil, fmt.Errorf("next-hop self, unchanged, peer-address and address are mutually exclusive")
 	}
 	return table.NewNexthopAction(oc.BgpNextHopType(
 		func() string {

@@ -25,6 +25,7 @@ import (
 	"time"
 
 	"github.com/osrg/gobgp/v4/api"
+	"github.com/osrg/gobgp/v4/internal/pkg/debuglog"
 	"github.com/osrg/gobgp/v4/internal/pkg/table"
 	"github.com/osrg/gobgp/v4/pkg/apiutil"
 	"github.com/osrg/gobgp/v4/pkg/config/oc"
@@ -138,9 +139,9 @@ func bmpLocRIBRouteMonitoring(msg *watchEventBestPath, info *table.PeerInfo, log
 func (b *bmpClient) tryConnect() *net.TCPConn {
 	interval := 1
 	for {
-		b.s.logger.Debug("Connecting to BMP server",
+		debuglog.Log(b.s.logger, "Connecting to BMP server",
 			slog.String("Topic", "bmp"),
-			slog.String("Key", b.host.String()))
+			slog.Any("Key", debuglog.Lazy(b.host)))
 		conn, err := net.Dial("tcp", b.host.String())
 		if err != nil {
 			select {
@@ -153,9 +154,9 @@ func (b *bmpClient) tryConnect() *net.TCPConn {
 				interval *= 2
 			}
 		} else {
-			b.s.logger.Debug("Connected to BMP server",
+			debuglog.Log(b.s.logger, "Connected to BMP server",
 				slog.String("Topic", "bmp"),
-				slog.String("Key", b.host.String()))
+				slog.Any("Key", debuglog.Lazy(b.host)))
 			return conn.(*net.TCPConn)
 		}
 	}
@@ -185,11 +186,11 @@ func (b *bmpClient) loop() {
 		if conn == nil {
 			break
 		}
-		atomic.StoreInt64(&b.uptime, time.Now().Unix())
+		b.uptime.Store(time.Now().Unix())
 
 		if func() bool {
 			defer func() {
-				atomic.StoreInt64(&b.downtime, time.Now().Unix())
+				b.downtime.Store(time.Now().Unix())
 				conn.Close()
 			}()
 			ops := []WatchOption{WatchPeer()}
@@ -227,7 +228,7 @@ func (b *bmpClient) loop() {
 
 			var tickerCh <-chan time.Time
 			if b.c.StatisticsTimeout == 0 {
-				b.s.logger.Debug("statistics reports disabled", slog.String("Topic", "bmp"))
+				debuglog.Log(b.s.logger, "statistics reports disabled", slog.String("Topic", "bmp"))
 			} else {
 				t := time.NewTicker(time.Duration(b.c.StatisticsTimeout) * time.Second)
 				defer t.Stop()
@@ -438,8 +439,8 @@ type bmpClient struct {
 	dead     chan struct{}
 	host     netip.AddrPort
 	c        *oc.BmpServerConfig
-	uptime   int64
-	downtime int64
+	uptime   atomic.Int64
+	downtime atomic.Int64
 }
 
 func bmpPeerUp(ev *watchEventPeer, t uint8, policy bool, pd uint64) *bmp.BMPMessage {
@@ -460,19 +461,30 @@ func bmpPeerDown(ev *watchEventPeer, t uint8, policy bool, pd uint64) *bmp.BMPMe
 	ph := bmp.NewBMPPeerHeader(t, flags, pd, ev.PeerAddress, ev.PeerAS, ev.PeerID, float64(ev.Timestamp.Unix()))
 
 	reasonCode := bmp.BMP_peerDownByUnknownReason
+	data := ev.StateReason.Data
 	switch ev.StateReason.Type {
-	case fsmDying, fsmInvalidMsg, fsmNotificationSent, fsmHoldTimerExpired, fsmIdleTimerExpired, fsmRestartTimerExpired:
+	case fsmDying, fsmInvalidMsg, fsmNotificationSent, fsmHoldTimerExpired, fsmIdleTimerExpired, fsmAdminReset:
 		reasonCode = bmp.BMP_PEER_DOWN_REASON_LOCAL_BGP_NOTIFICATION
 	case fsmAdminDown:
 		reasonCode = bmp.BMP_PEER_DOWN_REASON_LOCAL_NO_NOTIFICATION
-	case fsmNotificationRecv, fsmGracefulRestart, fsmHardReset:
+	case fsmNotificationRecv, fsmHardReset:
 		reasonCode = bmp.BMP_PEER_DOWN_REASON_REMOTE_BGP_NOTIFICATION
 	case fsmReadFailed, fsmWriteFailed:
 		reasonCode = bmp.BMP_PEER_DOWN_REASON_REMOTE_NO_NOTIFICATION
 	case fsmDeConfigured:
 		reasonCode = bmp.BMP_PEER_DOWN_REASON_PEER_DE_CONFIGURED
+	case fsmNewConnection:
+		// A new connection from the peer ended the session. RFC 7854
+		// Section 4.9: "Reason 2: The local system closed the session.
+		// No notification message was sent.  Following the reason code
+		// is a 2-byte field containing the code corresponding to the
+		// Finite State Machine (FSM) Event that caused the system to
+		// close the session (see Section 8.1 of [RFC4271])." The event
+		// is Event 17, TcpConnectionConfirmed.
+		reasonCode = bmp.BMP_PEER_DOWN_REASON_LOCAL_NO_NOTIFICATION
+		data = []byte{0, 17}
 	}
-	return bmp.NewBMPPeerDownNotification(*ph, uint8(reasonCode), ev.StateReason.notificationMessage(), ev.StateReason.Data)
+	return bmp.NewBMPPeerDownNotification(*ph, uint8(reasonCode), ev.StateReason.notificationMessage(), data)
 }
 
 func bmpPeerRoute(t uint8, policy bool, pd uint64, fourBytesAs bool, peeri *table.PeerInfo, timestamp int64, payload []byte) *bmp.BMPMessage {

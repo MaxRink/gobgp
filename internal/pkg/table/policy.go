@@ -33,6 +33,7 @@ import (
 
 	"github.com/gaissmai/bart"
 	"github.com/osrg/gobgp/v4/api"
+	"github.com/osrg/gobgp/v4/internal/pkg/debuglog"
 	"github.com/osrg/gobgp/v4/pkg/config/oc"
 	"github.com/osrg/gobgp/v4/pkg/packet/bgp"
 )
@@ -622,9 +623,66 @@ func NewNextHopSet(c []string) (*NextHopSet, error) {
 	}, nil
 }
 
+// neighborEntry is one entry of a neighbor set. zone is the interface of a
+// link-local entry. An entry without a zone matches a neighbor on any
+// interface.
+type neighborEntry struct {
+	prefix net.IPNet
+	zone   string
+}
+
+func (e neighborEntry) String() string {
+	if e.zone == "" {
+		return e.prefix.String()
+	}
+	ones, _ := e.prefix.Mask.Size()
+	return fmt.Sprintf("%s%%%s/%d", e.prefix.IP, e.zone, ones)
+}
+
+// parseNeighborEntry parses an address or a prefix, with an optional zone
+// for a link-local entry: "fe80::1%eth0" or "fe80::1%eth0/128".
+func parseNeighborEntry(s string) (neighborEntry, error) {
+	str := s
+	zone := ""
+	if addr, rest, ok := strings.Cut(s, "%"); ok {
+		z, plen, hasLen := strings.Cut(rest, "/")
+		if z == "" || strings.Contains(addr, "/") {
+			return neighborEntry{}, fmt.Errorf("invalid address or prefix: %s", s)
+		}
+		zone = z
+		str = addr
+		if hasLen {
+			str = addr + "/" + plen
+		}
+	}
+	_, cidr, err := net.ParseCIDR(str)
+	if err != nil {
+		addr := net.ParseIP(str)
+		if addr == nil {
+			return neighborEntry{}, fmt.Errorf("invalid address or prefix: %s", s)
+		}
+		mask := net.CIDRMask(32, 32)
+		if addr.To4() == nil {
+			mask = net.CIDRMask(128, 128)
+		}
+		cidr = &net.IPNet{
+			IP:   addr,
+			Mask: mask,
+		}
+	}
+	if zone != "" {
+		// A neighbor address has a zone only when it is link-local.
+		ones, _ := cidr.Mask.Size()
+		if cidr.IP.To4() != nil || ones < 10 || !cidr.IP.IsLinkLocalUnicast() {
+			return neighborEntry{}, fmt.Errorf("zone on a non link-local prefix: %s", s)
+		}
+	}
+	return neighborEntry{prefix: *cidr, zone: zone}, nil
+}
+
 type NeighborSet struct {
 	name string
-	list []net.IPNet
+	list []neighborEntry
 }
 
 func (s *NeighborSet) Name() string {
@@ -649,7 +707,7 @@ func (lhs *NeighborSet) Remove(arg DefinedSet) error {
 	if !ok {
 		return fmt.Errorf("type cast failed")
 	}
-	ps := make([]net.IPNet, 0, len(lhs.list))
+	ps := make([]neighborEntry, 0, len(lhs.list))
 	for _, x := range lhs.list {
 		found := false
 		for _, y := range rhs.list {
@@ -698,10 +756,18 @@ func (s *NeighborSet) MarshalJSON() ([]byte, error) {
 	return json.Marshal(s.ToConfig())
 }
 
-func NewNeighborSetFromApiStruct(name string, list []net.IPNet) (*NeighborSet, error) {
+func NewNeighborSetFromApiStruct(name string, list []string) (*NeighborSet, error) {
+	l := make([]neighborEntry, 0, len(list))
+	for _, x := range list {
+		e, err := parseNeighborEntry(x)
+		if err != nil {
+			return nil, err
+		}
+		l = append(l, e)
+	}
 	return &NeighborSet{
 		name: name,
-		list: list,
+		list: l,
 	}, nil
 }
 
@@ -713,24 +779,13 @@ func NewNeighborSet(c oc.NeighborSet) (*NeighborSet, error) {
 		}
 		return nil, fmt.Errorf("empty neighbor set name")
 	}
-	list := make([]net.IPNet, 0, len(c.NeighborInfoList))
+	list := make([]neighborEntry, 0, len(c.NeighborInfoList))
 	for _, x := range c.NeighborInfoList {
-		_, cidr, err := net.ParseCIDR(x)
+		e, err := parseNeighborEntry(x)
 		if err != nil {
-			addr := net.ParseIP(x)
-			if addr == nil {
-				return nil, fmt.Errorf("invalid address or prefix: %s", x)
-			}
-			mask := net.CIDRMask(32, 32)
-			if addr.To4() == nil {
-				mask = net.CIDRMask(128, 128)
-			}
-			cidr = &net.IPNet{
-				IP:   addr,
-				Mask: mask,
-			}
+			return nil, err
 		}
-		list = append(list, *cidr)
+		list = append(list, e)
 	}
 	return &NeighborSet{
 		name: name,
@@ -770,14 +825,21 @@ func (lhs *singleAsPathMatch) String() string {
 	return ""
 }
 
-func (m *singleAsPathMatch) Match(aspath []uint32) bool {
+// Match reports whether the AS path matches. aspath is the list from
+// GetAsSeqList and segments are the segments of the AS_PATH attribute.
+func (m *singleAsPathMatch) Match(aspath []uint32, segments []bgp.AsPathParamInterface) bool {
 	if len(aspath) == 0 {
 		return false
 	}
 	switch m.mode {
 	case INCLUDE:
-		if slices.Contains(aspath, m.asn) {
-			return true
+		// The "_" of a regular expression also matches the delimiters
+		// of AS_SET and AS_CONFED_SEQUENCE, so look at the AS numbers
+		// of every segment, not only those of AS_SEQUENCE.
+		for _, s := range segments {
+			if slices.Contains(s.GetAS(), m.asn) {
+				return true
+			}
 		}
 	case LEFT_MOST:
 		if m.asn == aspath[0] {
@@ -1402,7 +1464,7 @@ func (s *CommunitySet) MarshalJSON() ([]byte, error) {
 	return json.Marshal(s.ToConfig())
 }
 
-var _regexpCommunity = regexp.MustCompile(`(\d+):(\d+)`)
+var _regexpCommunity = regexp.MustCompile(`^(\d+):(\d+)$`)
 
 func ParseCommunity(arg string) (uint32, error) {
 	i, err := strconv.ParseUint(arg, 10, 32)
@@ -1412,8 +1474,14 @@ func ParseCommunity(arg string) (uint32, error) {
 
 	elems := _regexpCommunity.FindStringSubmatch(arg)
 	if len(elems) == 3 {
-		fst, _ := strconv.ParseUint(elems[1], 10, 16)
-		snd, _ := strconv.ParseUint(elems[2], 10, 16)
+		fst, err := strconv.ParseUint(elems[1], 10, 16)
+		if err != nil {
+			return 0, fmt.Errorf("failed to parse %s as community: %w", arg, err)
+		}
+		snd, err := strconv.ParseUint(elems[2], 10, 16)
+		if err != nil {
+			return 0, fmt.Errorf("failed to parse %s as community: %w", arg, err)
+		}
 		return uint32(fst<<16 | snd), nil
 	}
 	for i, v := range bgp.WellKnownCommunityNameMap {
@@ -1459,7 +1527,7 @@ func ParseExtCommunity(arg string) (bgp.ExtendedCommunityInterface, error) {
 	return bgp.ParseExtendedCommunity(subtype, value)
 }
 
-var _regexpCommunity2 = regexp.MustCompile(`^(\d+.)*\d+:\d+$`)
+var _regexpCommunity2 = regexp.MustCompile(`^(\d+\.)*\d+:\d+$`)
 
 func ParseCommunityRegexp(arg string) (*regexp.Regexp, error) {
 	i, err := strconv.ParseUint(arg, 10, 32)
@@ -1468,7 +1536,9 @@ func ParseCommunityRegexp(arg string) (*regexp.Regexp, error) {
 	}
 
 	if _regexpCommunity2.MatchString(arg) {
-		return regexp.Compile(fmt.Sprintf("^%s$", arg))
+		// The dot of an asdot AS number or of an IPv4 address is part
+		// of the value, not a wildcard.
+		return regexp.Compile(fmt.Sprintf("^%s$", strings.ReplaceAll(arg, ".", `\.`)))
 	}
 
 	for i, v := range bgp.WellKnownCommunityNameMap {
@@ -1497,6 +1567,19 @@ func ParseExtCommunityRegexp(arg string) (bgp.ExtendedCommunityAttrSubType, *reg
 		subtype = bgp.EC_SUBTYPE_LINK_BANDWIDTH
 	default:
 		return subtype, nil, fmt.Errorf("unknown ext-community subtype. rt, soo, encap, lb is supported")
+	}
+	if (subtype == bgp.EC_SUBTYPE_ROUTE_TARGET || subtype == bgp.EC_SUBTYPE_ROUTE_ORIGIN) &&
+		_regexpCommunity2.MatchString(elems[1]) {
+		// A route target or a route origin is matched against the
+		// String() form of the community, which shows a four-octet AS
+		// in asdot. Convert a literal value to that form, so that
+		// RT:65536:100 matches the same community as RT:1.0:100.
+		ec, err := bgp.ParseExtendedCommunity(subtype, elems[1])
+		if err != nil {
+			return subtype, nil, fmt.Errorf("invalid ext-community %q: %w", arg, err)
+		}
+		exp, err := regexp.Compile("^" + regexp.QuoteMeta(ec.String()) + "$")
+		return subtype, exp, err
 	}
 	exp, err := ParseCommunityRegexp(elems[1])
 	return subtype, exp, err
@@ -1582,6 +1665,11 @@ type extCommunityMatcher struct {
 }
 
 func compileExtCommunityMatcher(subtype bgp.ExtendedCommunityAttrSubType, re *regexp.Regexp) extCommunityMatcher {
+	// A Link Bandwidth community is a LinkBandwidthExtended, which only
+	// the regexp mode handles.
+	if subtype == bgp.EC_SUBTYPE_LINK_BANDWIDTH {
+		return extCommunityMatcher{subtype: subtype, mode: extCommMatchRegexp, re: re}
+	}
 	s := re.String()
 	body, anchored := anchoredBody(s)
 	if anchored {
@@ -2133,7 +2221,10 @@ func (c *NeighborCondition) Evaluate(path *Path, options *PolicyOptions) bool {
 	}
 	result := false
 	for _, n := range c.set.list {
-		if n.Contains(neighbor.AsSlice()) {
+		if n.zone != "" && n.zone != neighbor.Zone() {
+			continue
+		}
+		if n.prefix.Contains(neighbor.AsSlice()) {
 			result = true
 			break
 		}
@@ -2184,8 +2275,12 @@ func (c *AsPathCondition) Option() MatchOption {
 func (c *AsPathCondition) Evaluate(path *Path, _ *PolicyOptions) bool {
 	if len(c.set.singleList) > 0 {
 		aspath := path.GetAsSeqList()
+		var segments []bgp.AsPathParamInterface
+		if a := path.GetAsPath(); a != nil {
+			segments = a.Value
+		}
 		for _, m := range c.set.singleList {
-			result := m.Match(aspath)
+			result := m.Match(aspath, segments)
 			if c.option == MATCH_OPTION_ALL && !result {
 				return false
 			}
@@ -2337,9 +2432,6 @@ func (c *ExtCommunityCondition) Evaluate(path *Path, _ *PolicyOptions) bool {
 		!c.set.needSlowScan && len(c.set.anyIndex) > 0 {
 		found := false
 		for _, x := range es {
-			if !isTransitiveType(x) {
-				continue
-			}
 			ec, ok := x.(*bgp.TwoOctetAsSpecificExtended)
 			if !ok {
 				continue
@@ -2360,10 +2452,6 @@ func (c *ExtCommunityCondition) Evaluate(path *Path, _ *PolicyOptions) bool {
 	for _, m := range c.set.matchers {
 		result = false
 		for _, x := range es {
-			// match only with transitive community. see RFC7153
-			if !isTransitiveType(x) {
-				continue
-			}
 			var xStr string
 			if m.matchesExtCommunity(x, &xStr) {
 				result = true
@@ -2880,10 +2968,6 @@ func RegexpRemoveExtCommunities(path *Path, exps []*regexp.Regexp, subtypes []bg
 	newComms := make([]bgp.ExtendedCommunityInterface, 0, len(comms))
 	for _, comm := range comms {
 		match := false
-		// match only with transitive community. see RFC7153
-		if !isTransitiveType(comm) {
-			continue
-		}
 		for idx, exp := range exps {
 			if subTypeEqual(comm, subtypes[idx]) && exp.MatchString(comm.String()) {
 				match = true
@@ -3423,6 +3507,12 @@ func NewAsPathPrependAction(action oc.SetAsPathPrepend) (*AsPathPrependAction, e
 		asn, err := strconv.ParseUint(action.As, 10, 32)
 		if err != nil {
 			return nil, fmt.Errorf("AS number string invalid")
+		}
+		// RFC 7607 Section 2: "A BGP speaker MUST NOT originate or
+		// propagate a route with an AS number of zero in the AS_PATH,
+		// AS4_PATH, AGGREGATOR, or AS4_AGGREGATOR attributes."
+		if asn == 0 {
+			return nil, fmt.Errorf("AS number 0 is reserved and cannot be prepended")
 		}
 		a.asn = uint32(asn)
 	}
@@ -4040,7 +4130,8 @@ func (r *RoutingPolicy) ApplyPolicy(id string, dir PolicyDirection, before *Path
 	r.mu.RLock()
 	defer r.mu.RUnlock()
 
-	for _, p := range r.getPolicy(id, dir) {
+	policies := r.getPolicy(id, dir)
+	for _, p := range policies {
 		result, after = p.Apply(r.logger, after, options)
 		if result != ROUTE_TYPE_NONE {
 			break
@@ -4048,6 +4139,11 @@ func (r *RoutingPolicy) ApplyPolicy(id string, dir PolicyDirection, before *Path
 	}
 	if result == ROUTE_TYPE_NONE {
 		result = r.getDefaultPolicy(id, dir)
+		// A configured list without an explicit default implicitly accepts.
+		// Keep that default unset so removing the list removes the assignment.
+		if result == ROUTE_TYPE_NONE && len(policies) != 0 {
+			result = ROUTE_TYPE_ACCEPT
+		}
 	}
 	switch result {
 	case ROUTE_TYPE_ACCEPT:
@@ -4118,7 +4214,7 @@ func (r *RoutingPolicy) setDefaultPolicy(id string, dir PolicyDirection, typ Rou
 func (r *RoutingPolicy) getAssignmentFromConfig(dir PolicyDirection, a oc.ApplyPolicy) ([]*Policy, RouteType, error) {
 	var names []string
 	var cdef oc.DefaultPolicyType
-	def := ROUTE_TYPE_ACCEPT
+	def := ROUTE_TYPE_NONE
 	c := a.Config
 	switch dir {
 	case POLICY_DIRECTION_IMPORT:
@@ -4130,8 +4226,11 @@ func (r *RoutingPolicy) getAssignmentFromConfig(dir PolicyDirection, a oc.ApplyP
 	default:
 		return nil, def, fmt.Errorf("invalid policy direction")
 	}
-	if cdef == oc.DEFAULT_POLICY_TYPE_REJECT_ROUTE {
+	switch {
+	case cdef == oc.DEFAULT_POLICY_TYPE_REJECT_ROUTE:
 		def = ROUTE_TYPE_REJECT
+	case cdef != "":
+		def = ROUTE_TYPE_ACCEPT
 	}
 	ps := make([]*Policy, 0, len(names))
 	seen := make(map[string]bool)
@@ -4418,13 +4517,14 @@ func (r *RoutingPolicy) AddDefinedSet(s DefinedSet, replace bool) error {
 	if m, ok := r.definedSetMap[s.Type()]; !ok {
 		return fmt.Errorf("invalid defined-set type: %d", s.Type())
 	} else {
-		if d, ok := m[s.Name()]; ok && !replace {
-			if err := d.Append(s); err != nil {
-				return err
+		if d, ok := m[s.Name()]; ok {
+			// Conditions hold the set pointer, so update it in place.
+			if replace {
+				return d.Replace(s)
 			}
-		} else {
-			m[s.Name()] = s
+			return d.Append(s)
 		}
+		m[s.Name()] = s
 	}
 	return nil
 }
@@ -4581,7 +4681,7 @@ func (r *RoutingPolicy) DeletePolicy(x *Policy, all, preserve bool) (err error) 
 		err = fmt.Errorf("not found policy: %s", name)
 		return err
 	}
-	// The assignment map holds the global RIB and the route server clients that
+	// The assignment map holds the global RIB and the peers that
 	// still exist. An entry is removed when the peer goes away.
 	inUse := func() bool {
 		for id := range r.assignmentMap {
@@ -4601,7 +4701,7 @@ func (r *RoutingPolicy) DeletePolicy(x *Policy, all, preserve bool) (err error) 
 			err = fmt.Errorf("can't delete. policy %s is in use", name)
 			return err
 		}
-		r.logger.Debug("delete policy",
+		debuglog.Log(r.logger, "delete policy",
 			slog.String("Topic", "Policy"),
 			slog.String("Key", name))
 		delete(pMap, name)
@@ -4616,7 +4716,7 @@ func (r *RoutingPolicy) DeletePolicy(x *Policy, all, preserve bool) (err error) 
 
 		for _, st := range statements {
 			if !r.statementInUse(st) {
-				r.logger.Debug("delete unused statement",
+				debuglog.Log(r.logger, "delete unused statement",
 					slog.String("Topic", "Policy"),
 					slog.String("Key", st.Name))
 				delete(sMap, st.Name)
@@ -4772,7 +4872,18 @@ func (r *RoutingPolicy) setPeerPolicy(id string, c oc.ApplyPolicy) {
 				slog.String("Topic", "Policy"),
 				slog.String("Dir", dir.String()),
 				slog.String("Error", err.Error()))
+			if id != GLOBAL_RIB_NAME {
+				// An invalid peer assignment must not fall back to global policy.
+				r.setPolicy(id, dir, nil)
+				r.setDefaultPolicy(id, dir, ROUTE_TYPE_REJECT)
+			}
 			continue
+		}
+		// The global assignment defaults to accept. Keep NONE for an absent
+		// regular-peer assignment so the server can select the global policy
+		// for that direction. Route-server defaults are resolved by the server.
+		if id == GLOBAL_RIB_NAME && def == ROUTE_TYPE_NONE {
+			def = ROUTE_TYPE_ACCEPT
 		}
 		r.setDefaultPolicy(id, dir, def)
 		r.setPolicy(id, dir, ps)
@@ -4790,6 +4901,16 @@ func (r *RoutingPolicy) SetPeerPolicy(id string, c oc.ApplyPolicy) error {
 	exportPolicies, defaultExport, err := r.getAssignmentFromConfig(POLICY_DIRECTION_EXPORT, c)
 	if err != nil {
 		return fmt.Errorf("failed to get %s policy info for %s: %w", POLICY_DIRECTION_EXPORT, id, err)
+	}
+	// Global configuration keeps its accept default; absent regular-peer
+	// directions stay unset so the server can resolve the global fallback.
+	if id == GLOBAL_RIB_NAME {
+		if defaultImport == ROUTE_TYPE_NONE {
+			defaultImport = ROUTE_TYPE_ACCEPT
+		}
+		if defaultExport == ROUTE_TYPE_NONE {
+			defaultExport = ROUTE_TYPE_ACCEPT
+		}
 	}
 	r.setDefaultPolicy(id, POLICY_DIRECTION_IMPORT, defaultImport)
 	r.setPolicy(id, POLICY_DIRECTION_IMPORT, importPolicies)
@@ -4842,10 +4963,6 @@ func NewRoutingPolicy(logger *slog.Logger) *RoutingPolicy {
 func CanImportToVrf(v *Vrf, path *Path) bool {
 	extComms := path.GetExtCommunities()
 	for _, x := range extComms {
-		// match only with transitive community. see RFC7153
-		if !isTransitiveType(x) {
-			continue
-		}
 		key, err := bgp.ExtCommRouteTargetKey(x)
 		if err != nil {
 			continue
@@ -4853,13 +4970,6 @@ func CanImportToVrf(v *Vrf, path *Path) bool {
 		if _, found := v.ImportRt[key]; found {
 			return true
 		}
-	}
-	return false
-}
-
-func isTransitiveType(ec bgp.ExtendedCommunityInterface) bool {
-	if ecType, _ := ec.GetTypes(); ecType < bgp.EC_TYPE_NON_TRANSITIVE_TWO_OCTET_AS_SPECIFIC {
-		return true
 	}
 	return false
 }

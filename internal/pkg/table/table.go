@@ -17,11 +17,14 @@ package table
 
 import (
 	"bytes"
+	"encoding/binary"
 	"fmt"
+	"iter"
 	"log/slog"
 	"math/bits"
 	"net"
 	"net/netip"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -52,6 +55,13 @@ func addrPrefixOnlySerialize(nlri bgp.NLRI) []byte {
 		copy(b[8:], T.Prefix.Addr().AsSlice())
 		b[8+byteLen] = uint8(T.Prefix.Bits())
 		return b
+	case *bgp.LsAddrPrefix:
+		// As in tableKey, a BGP-LS NLRI is told apart by its full
+		// serialized form: String omits fields (the OSPF area of a node)
+		// that make two NLRIs different destinations.
+		if serialized, err := T.Serialize(); err == nil {
+			return serialized
+		}
 	}
 	return []byte(nlri.String())
 }
@@ -105,11 +115,20 @@ func tableKey(nlri bgp.NLRI) addrPrefixKey {
 
 // destinationShard is a sharded bucket that owns both the map subset and the lock
 // that protects both map operations and destination data within this shard.
-// mp is created by the first insert into this shard. Reading a nil map is
-// valid, so only the write paths have to create it.
+//
+// mp holds the first destination of every key. The destinations whose
+// NLRI differs from it but has the same key, a collision of the 64-bit
+// hash, follow it in collisions[key] in the order they were inserted. A
+// key almost never collides, so a destination costs one map entry and no
+// slice, and collisions stays nil.
+//
+// Both maps are created by the first insert into them. Reading a nil map
+// is valid, so only the write paths have to create them. Use the methods
+// below rather than the maps, so that the collisions are never missed.
 type destinationShard struct {
-	mu sync.RWMutex
-	mp map[addrPrefixKey][]*destination
+	mu         sync.RWMutex
+	mp         map[addrPrefixKey]*destination
+	collisions map[addrPrefixKey][]*destination
 }
 
 // destinationShardCount is the number of shards of a table that several
@@ -125,13 +144,143 @@ const (
 	singleShard           = 1
 )
 
-// put stores dests under key and creates mp on the first insert into this
-// shard. The caller must hold the write lock.
-func (s *destinationShard) put(key addrPrefixKey, dests []*destination) {
-	if s.mp == nil {
-		s.mp = make(map[addrPrefixKey][]*destination)
+// lookup returns the destination of nlri, whose key is key, or nil. The
+// caller must hold the lock.
+func (s *destinationShard) lookup(key addrPrefixKey, nlri bgp.NLRI) *destination {
+	d, ok := s.mp[key]
+	if !ok {
+		return nil
 	}
-	s.mp[key] = dests
+	if AddrPrefixOnlyCompare(d.nlri, nlri) == 0 {
+		return d
+	}
+	for _, d := range s.collisions[key] {
+		if AddrPrefixOnlyCompare(d.nlri, nlri) == 0 {
+			return d
+		}
+	}
+	return nil
+}
+
+// first returns the destination that was inserted first under key, or
+// nil. The caller must hold the lock.
+func (s *destinationShard) first(key addrPrefixKey) *destination {
+	return s.mp[key]
+}
+
+// add inserts dest, whose NLRI is not in the shard yet, under key. It
+// reports whether another destination already has that key. The caller
+// must hold the write lock.
+func (s *destinationShard) add(key addrPrefixKey, dest *destination) (collision bool) {
+	if _, ok := s.mp[key]; !ok {
+		if s.mp == nil {
+			s.mp = make(map[addrPrefixKey]*destination)
+		}
+		s.mp[key] = dest
+		return false
+	}
+	if s.collisions == nil {
+		s.collisions = make(map[addrPrefixKey][]*destination)
+	}
+	s.collisions[key] = append(s.collisions[key], dest)
+	return true
+}
+
+// set replaces the destination of the NLRI of dest with dest, or inserts
+// dest if the NLRI is not in the shard. It returns the destination it
+// replaced, or nil, and reports whether dest was inserted under a key that
+// another destination already has. The caller must hold the write lock.
+func (s *destinationShard) set(key addrPrefixKey, dest *destination) (collision bool, replaced *destination) {
+	// When mp has no destination under key, collisions[key] is empty too,
+	// so dest goes into mp directly. d is nil then.
+	d, ok := s.mp[key]
+	if !ok || AddrPrefixOnlyCompare(d.nlri, dest.nlri) == 0 {
+		if s.mp == nil {
+			s.mp = make(map[addrPrefixKey]*destination)
+		}
+		s.mp[key] = dest
+		return false, d
+	}
+	for i, d := range s.collisions[key] {
+		if AddrPrefixOnlyCompare(d.nlri, dest.nlri) == 0 {
+			s.collisions[key][i] = dest
+			return false, d
+		}
+	}
+	return s.add(key, dest), nil
+}
+
+// remove removes the destination of nlri, whose key is key, if the shard
+// holds it. When the first destination of a key goes, the next one of
+// collisions[key] takes its place, so the order of the others is kept.
+// The caller must hold the write lock.
+func (s *destinationShard) remove(key addrPrefixKey, nlri bgp.NLRI) {
+	d, ok := s.mp[key]
+	if !ok {
+		return
+	}
+	if AddrPrefixOnlyCompare(d.nlri, nlri) == 0 {
+		if s.collisions == nil {
+			delete(s.mp, key)
+			return
+		}
+		others := s.collisions[key]
+		if len(others) == 0 {
+			delete(s.mp, key)
+			return
+		}
+		s.mp[key] = others[0]
+		s.setCollisions(key, slices.Delete(others, 0, 1))
+		return
+	}
+	others := s.collisions[key]
+	for i, d := range others {
+		if AddrPrefixOnlyCompare(d.nlri, nlri) == 0 {
+			s.setCollisions(key, slices.Delete(others, i, i+1))
+			return
+		}
+	}
+}
+
+func (s *destinationShard) setCollisions(key addrPrefixKey, others []*destination) {
+	if len(others) != 0 {
+		s.collisions[key] = others
+		return
+	}
+	delete(s.collisions, key)
+	if len(s.collisions) == 0 {
+		s.collisions = nil
+	}
+}
+
+// numCollisions returns the number of destinations that share their key
+// with a destination inserted before them. The caller must hold the lock.
+func (s *destinationShard) numCollisions() int {
+	n := 0
+	for _, others := range s.collisions {
+		n += len(others)
+	}
+	return n
+}
+
+// all yields every destination of the shard: first the destinations in
+// mp, then the ones in collisions. The caller must hold the lock for the
+// whole iteration and must not insert or remove destinations during it.
+func (s *destinationShard) all() iter.Seq[*destination] {
+	return func(yield func(*destination) bool) {
+		for _, d := range s.mp {
+			if !yield(d) {
+				return
+			}
+		}
+		for _, others := range s.collisions {
+			for _, d := range others {
+				if !yield(d) {
+					return
+				}
+			}
+		}
+	}
 }
 
 type destinationShards []destinationShard
@@ -203,10 +352,8 @@ func (d *Destinations) iterateAllDestinations(fn func(*destination)) {
 	for i := range shards {
 		shard := &shards[i]
 		shard.mu.RLock()
-		for _, dests := range shard.mp {
-			for _, dest := range dests {
-				fn(dest)
-			}
+		for dest := range shard.all() {
+			fn(dest)
 		}
 		shard.mu.RUnlock()
 	}
@@ -220,50 +367,48 @@ func (d *Destinations) Get(nlri bgp.NLRI) *destination {
 	shard.mu.RLock()
 	defer shard.mu.RUnlock()
 
-	key := tableKey(nlri)
-	dests, ok := shard.mp[key]
-	if !ok {
-		return nil
-	}
-
-	for _, dest := range dests {
-		if AddrPrefixOnlyCompare(dest.nlri, nlri) == 0 {
-			return dest.snapshot()
-		}
+	if dest := shard.lookup(tableKey(nlri), nlri); dest != nil {
+		return dest.snapshot()
 	}
 	return nil
 }
 
-func (d *Destinations) InsertUpdate(dest *destination) (collision bool) {
+func (d *Destinations) InsertUpdate(dest *destination) (collision bool, replaced *destination) {
 	shard := d.getShardForInsert(dest.nlri)
 	shard.mu.Lock()
 	defer shard.mu.Unlock()
 
-	nlri := dest.nlri
-	key := tableKey(nlri)
-	new := false
-	if _, ok := shard.mp[key]; !ok {
-		shard.put(key, make([]*destination, 0))
-		new = true
-	}
-	for i, v := range shard.mp[key] {
-		if AddrPrefixOnlyCompare(v.nlri, nlri) == 0 {
-			shard.mp[key][i] = dest
-			return collision
-		}
-	}
-	if !new {
-		// we have collision
-		collision = true
-	}
-	shard.mp[key] = append(shard.mp[key], dest)
-	return collision
+	return shard.set(tableKey(dest.nlri), dest)
 }
 
-func macKeyHash(rt bgp.ExtendedCommunityInterface, mac net.HardwareAddr) macKey {
-	b, _ := rt.Serialize()
-	b = append(b, mac...)
-	return macKey(fnv1a.HashBytes64(b))
+func macRouteTargetKey(rt bgp.ExtendedCommunityInterface) (uint64, error) {
+	key, err := bgp.ExtCommRouteTargetKey(rt)
+	if err == nil || rt == nil {
+		return key, err
+	}
+	// Raw extended communities supplied by the API can encode the same
+	// Route Target as a typed community.
+	wire, err := rt.Serialize()
+	if err != nil {
+		return 0, err
+	}
+	if len(wire) != 8 {
+		return 0, bgp.ErrInvalidRouteTarget
+	}
+	return binary.BigEndian.Uint64(wire), nil
+}
+
+func macKeyHash(rt uint64, mac net.HardwareAddr) macKey {
+	return macKey(fnv1a.AddBytes64(fnv1a.HashUint64(rt), mac))
+}
+
+func evpnMACAddress(nlri bgp.NLRI) net.HardwareAddr {
+	if evpn, ok := nlri.(*bgp.EVPNNLRI); ok {
+		if mac, ok := evpn.RouteTypeData.(*bgp.EVPNMacIPAdvertisementRoute); ok {
+			return mac.MacAddress
+		}
+	}
+	return nil
 }
 
 type EVPNMacNLRIs struct {
@@ -275,11 +420,19 @@ func NewEVPNMacNLRIs() *EVPNMacNLRIs {
 	return &EVPNMacNLRIs{mp: make(map[macKey]map[*destination]struct{}), mu: &sync.RWMutex{}}
 }
 
-func (e *EVPNMacNLRIs) Get(rt bgp.ExtendedCommunityInterface, mac net.HardwareAddr) (d []*destination) {
+func (e *EVPNMacNLRIs) Get(rt bgp.ExtendedCommunityInterface, mac net.HardwareAddr) []*destination {
+	key, err := macRouteTargetKey(rt)
+	if err != nil {
+		return nil
+	}
+	return e.destinations(macKeyHash(key, mac))
+}
+
+func (e *EVPNMacNLRIs) destinations(key macKey) (d []*destination) {
 	e.mu.RLock()
 	defer e.mu.RUnlock()
 
-	if dests, ok := e.mp[macKeyHash(rt, mac)]; ok {
+	if dests, ok := e.mp[key]; ok {
 		d = make([]*destination, len(dests))
 		i := 0
 		for dest := range dests {
@@ -290,27 +443,35 @@ func (e *EVPNMacNLRIs) Get(rt bgp.ExtendedCommunityInterface, mac net.HardwareAd
 	return d
 }
 
-func (e *EVPNMacNLRIs) Insert(rt bgp.ExtendedCommunityInterface, mac net.HardwareAddr, dest *destination) {
-	e.mu.Lock()
-	defer e.mu.Unlock()
-
-	macKey := macKeyHash(rt, mac)
-	if _, ok := e.mp[macKey]; !ok {
-		e.mp[macKey] = make(map[*destination]struct{})
-	}
-	e.mp[macKey][dest] = struct{}{}
+func (e *EVPNMacNLRIs) contains(key macKey, dest *destination) bool {
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+	_, ok := e.mp[key][dest]
+	return ok
 }
 
-func (e *EVPNMacNLRIs) Remove(rt bgp.ExtendedCommunityInterface, mac net.HardwareAddr, dest *destination) {
+func (e *EVPNMacNLRIs) update(dest *destination, mac net.HardwareAddr, add, remove []uint64) {
+	if len(add) == 0 && len(remove) == 0 {
+		return
+	}
 	e.mu.Lock()
 	defer e.mu.Unlock()
 
-	macKey := macKeyHash(rt, mac)
-	if dests, ok := e.mp[macKey]; ok {
-		delete(dests, dest)
-		if len(dests) == 0 {
-			delete(e.mp, macKey)
+	for _, rt := range remove {
+		key := macKeyHash(rt, mac)
+		if dests, ok := e.mp[key]; ok {
+			delete(dests, dest)
+			if len(dests) == 0 {
+				delete(e.mp, key)
+			}
 		}
+	}
+	for _, rt := range add {
+		key := macKeyHash(rt, mac)
+		if e.mp[key] == nil {
+			e.mp[key] = make(map[*destination]struct{})
+		}
+		e.mp[key][dest] = struct{}{}
 	}
 }
 
@@ -322,13 +483,14 @@ type Table struct {
 	// this is a map[rt, MAC address]map[addrPrefixKey][]nlri
 	// this holds a map for a set of prefixes.
 	macIndex *EVPNMacNLRIs
-	// vpnIdx indexes all known paths by Route Target for O(1) RT-based lookup.
-	// Non-nil only for families that carry RT extended communities (VPNV4-6, EVPN, ...).
-	vpnIdx *VPNPathIndex
+	// vpnIdx maps a Route Target to the destinations that have a path with
+	// it. Non-nil only for families that carry RT extended communities
+	// (VPNV4-6, EVPN, ...).
+	vpnIdx *vpnRTIndex
 }
 
 // vpnFamilies lists the route families whose paths carry RT extended communities
-// and should therefore be indexed in VPNPathIndex.
+// and should therefore be indexed in vpnRTIndex.
 func isVPNFamily(rf bgp.Family) bool {
 	switch rf {
 	case bgp.RF_IPv4_VPN, bgp.RF_IPv6_VPN,
@@ -351,9 +513,9 @@ func newSingleShardTable(logger *slog.Logger, rf bgp.Family) *Table {
 }
 
 func newTable(logger *slog.Logger, rf bgp.Family, shardCount uint32, dsts ...*destination) *Table {
-	var vpnIdx *VPNPathIndex
+	var vpnIdx *vpnRTIndex
 	if isVPNFamily(rf) {
-		vpnIdx = NewVPNPathIndex()
+		vpnIdx = newVPNRTIndex()
 	}
 	t := &Table{
 		Family:       rf,
@@ -366,12 +528,6 @@ func newTable(logger *slog.Logger, rf bgp.Family, shardCount uint32, dsts ...*de
 		t.setDestination(dst)
 	}
 	return t
-}
-
-// GetVPNIndex returns the RT-keyed path index for this table, or nil if the
-// table's family does not carry RT extended communities.
-func (t *Table) GetVPNIndex() *VPNPathIndex {
-	return t.vpnIdx
 }
 
 func (t *Table) GetFamily() bgp.Family {
@@ -481,61 +637,31 @@ func (t *Table) validatePath(path *Path) {
 // Caller must hold the shard lock before calling this.
 func (t *Table) getOrCreateDest(shard *destinationShard, nlri bgp.NLRI, size int) *destination {
 	key := tableKey(nlri)
-
-	// Check if destination already exists
-	if dests, ok := shard.mp[key]; ok {
-		for _, dest := range dests {
-			if AddrPrefixOnlyCompare(dest.nlri, nlri) == 0 {
-				return dest
-			}
-		}
+	if dest := shard.lookup(key, nlri); dest != nil {
+		return dest
 	}
-
-	// Create and insert new destination
 	dest := newDestination(nlri, size)
-	if _, ok := shard.mp[key]; !ok {
-		shard.put(key, make([]*destination, 0))
-	}
-	shard.mp[key] = append(shard.mp[key], dest)
+	shard.add(key, dest)
 	return dest
 }
 
 // deleteDest removes a destination from the shard.
 // Caller must hold the shard lock before calling this.
 func (t *Table) deleteDest(shard *destinationShard, dest *destination) {
-	count := 0
-	for _, v := range dest.localIdMap.bitmap {
-		count += bits.OnesCount64(v)
-	}
-	if len(dest.localIdMap.bitmap) != 0 && count != 1 {
-		return
+	// A destination that allocates path IDs stays while an ID other than
+	// the reserved zero is in use. One without a Bitmap allocates none.
+	if ids := dest.localIdMap; ids != nil {
+		count := 0
+		for _, v := range ids.bitmap {
+			count += bits.OnesCount64(v)
+		}
+		if len(ids.bitmap) != 0 && count != 1 {
+			return
+		}
 	}
 
 	nlri := dest.GetNlri()
-	key := tableKey(nlri)
-	if _, ok := shard.mp[key]; !ok {
-		return
-	}
-	for i, v := range shard.mp[key] {
-		if AddrPrefixOnlyCompare(v.nlri, nlri) == 0 {
-			shard.mp[key] = append(shard.mp[key][:i], shard.mp[key][i+1:]...)
-			if len(shard.mp[key]) == 0 {
-				delete(shard.mp, key)
-			}
-			break
-		}
-	}
-
-	// Clean up EVPN mac index
-	if evpnNlri, ok := nlri.(*bgp.EVPNNLRI); ok {
-		if macadv, ok := evpnNlri.RouteTypeData.(*bgp.EVPNMacIPAdvertisementRoute); ok {
-			for _, path := range dest.knownPathList {
-				for _, ec := range path.GetRouteTargets() {
-					t.macIndex.Remove(ec, macadv.MacAddress, dest)
-				}
-			}
-		}
-	}
+	shard.remove(tableKey(nlri), nlri)
 }
 
 func (t *Table) update(newPath *Path, selectionOptions oc.RouteSelectionOptionsConfig) *Update {
@@ -566,51 +692,13 @@ func (t *Table) update(newPath *Path, selectionOptions oc.RouteSelectionOptionsC
 	// far did remove a path, so it is always a change.
 	u.Changed = newPath.IsWithdraw || oldPath == nil || !newPath.Equal(oldPath)
 
-	if evpnNlri, ok := nlri.(*bgp.EVPNNLRI); ok {
-		if macadv, ok := evpnNlri.RouteTypeData.(*bgp.EVPNMacIPAdvertisementRoute); ok {
-			for _, ec := range newPath.GetRouteTargets() {
-				t.macIndex.Insert(ec, macadv.MacAddress, dst)
-			}
-		}
+	if mac := evpnMACAddress(nlri); mac != nil {
+		add, remove := routeTargetChanges(dst, newPath, oldPath, macRouteTargetKey)
+		t.macIndex.update(dst, mac, add, remove)
 	}
 
-	t.updateVPNIdx(u, newPath, oldPath)
+	t.vpnIdx.update(dst, newPath, oldPath)
 	return u
-}
-
-// updateVPNIdx keeps the vpnIdx in sync with the VPN path table after each
-// update. It must be called immediately after dst.Calculate so that
-// OldKnownPathList and KnownPathList reflect the state before and after the
-// change respectively.
-func (t *Table) updateVPNIdx(u *Update, newPath, oldPath *Path) {
-	if t.vpnIdx == nil {
-		return
-	}
-	if newPath.RemoteID() != 0 {
-		// ADD-PATH: each (source, path-ID) pair is a distinct entry.
-		// oldPath is the previous path with the same (source, path-ID) returned by
-		// implicitWithdraw (non-withdrawal) or explicitWithdraw (withdrawal).
-		if newPath.IsWithdraw {
-			t.vpnIdx.UnregisterPath(oldPath)
-		} else {
-			t.vpnIdx.UnregisterPath(oldPath)
-			t.vpnIdx.RegisterPath(newPath)
-		}
-		return
-	}
-	// No-add-path: track only the best path per NLRI.
-	// KnownPathList is sorted by computeKnownBestPath, so [0] is the best.
-	var oldBest, newBest *Path
-	if len(u.OldKnownPathList) > 0 {
-		oldBest = u.OldKnownPathList[0]
-	}
-	if len(u.KnownPathList) > 0 {
-		newBest = u.KnownPathList[0]
-	}
-	if oldBest != newBest {
-		t.vpnIdx.UnregisterPath(oldBest)
-		t.vpnIdx.RegisterPath(newBest)
-	}
 }
 
 // GetDestinations returns snapshots of all destinations in the table.
@@ -648,17 +736,9 @@ func (t *Table) SelectDestination(nlri bgp.NLRI, option DestinationSelectOption)
 	shard.mu.RLock()
 	defer shard.mu.RUnlock()
 
-	key := tableKey(nlri)
-	dests, ok := shard.mp[key]
-	if !ok {
-		return nil
-	}
-
-	for _, dest := range dests {
-		if AddrPrefixOnlyCompare(dest.nlri, nlri) == 0 {
-			// Call Select while holding lock, which returns a new destination
-			return dest.Select(option)
-		}
+	if dest := shard.lookup(tableKey(nlri), nlri); dest != nil {
+		// Call Select while holding lock, which returns a new destination
+		return dest.Select(option)
 	}
 	return nil
 }
@@ -771,14 +851,14 @@ func (t *Table) GetMUPDestinationsWithRouteType(p string) ([]*destination, error
 }
 
 func (t *Table) setDestination(dst *destination) {
-	if collision := t.destinations.InsertUpdate(dst); collision {
+	collision, replaced := t.destinations.InsertUpdate(dst)
+	if collision {
 		// Get the first prefix in this collision bucket
 		firstPrefix := ""
 		if shard := t.destinations.getShard(dst.GetNlri()); shard != nil {
 			shard.mu.RLock()
-			key := tableKey(dst.GetNlri())
-			if dests, ok := shard.mp[key]; ok && len(dests) > 0 {
-				firstPrefix = dests[0].GetNlri().String()
+			if first := shard.first(tableKey(dst.GetNlri())); first != nil {
+				firstPrefix = first.GetNlri().String()
 			}
 			shard.mu.RUnlock()
 		}
@@ -791,14 +871,11 @@ func (t *Table) setDestination(dst *destination) {
 		)
 	}
 
-	if nlri, ok := dst.nlri.(*bgp.EVPNNLRI); ok {
-		if macadv, ok := nlri.RouteTypeData.(*bgp.EVPNMacIPAdvertisementRoute); ok {
-			for _, path := range dst.knownPathList {
-				for _, ec := range path.GetRouteTargets() {
-					t.macIndex.Insert(ec, macadv.MacAddress, dst)
-				}
-			}
+	if mac := evpnMACAddress(dst.nlri); mac != nil {
+		if replaced != nil {
+			t.macIndex.update(replaced, mac, nil, routeTargetKeys(macRouteTargetKey, replaced.knownPathList...))
 		}
+		t.macIndex.update(dst, mac, routeTargetKeys(macRouteTargetKey, dst.knownPathList...), nil)
 	}
 }
 
@@ -809,12 +886,10 @@ func (t *Table) Bests(id string, as uint32) []*Path {
 	for i := range shards {
 		shard := &shards[i]
 		shard.mu.RLock()
-		for _, dests := range shard.mp {
-			for _, dest := range dests {
-				path := dest.GetBestPath(id, as)
-				if path != nil {
-					paths = append(paths, path)
-				}
+		for dest := range shard.all() {
+			path := dest.GetBestPath(id, as)
+			if path != nil {
+				paths = append(paths, path)
 			}
 		}
 		shard.mu.RUnlock()
@@ -829,12 +904,10 @@ func (t *Table) MultiBests(id string) [][]*Path {
 	for i := range shards {
 		shard := &shards[i]
 		shard.mu.RLock()
-		for _, dests := range shard.mp {
-			for _, dest := range dests {
-				path := dest.GetMultiBestPath(id)
-				if path != nil {
-					paths = append(paths, path)
-				}
+		for dest := range shard.all() {
+			path := dest.GetMultiBestPath(id)
+			if path != nil {
+				paths = append(paths, path)
 			}
 		}
 		shard.mu.RUnlock()
@@ -849,19 +922,63 @@ func (t *Table) GetKnownPathList(id string, as uint32) []*Path {
 	for i := range shards {
 		shard := &shards[i]
 		shard.mu.RLock()
-		for _, dests := range shard.mp {
-			for _, dest := range dests {
-				paths = append(paths, dest.GetKnownPathList(id, as)...)
-			}
+		for dest := range shard.all() {
+			paths = append(paths, dest.GetKnownPathList(id, as)...)
 		}
 		shard.mu.RUnlock()
 	}
 	return paths
 }
 
+// GetKnownPathListByDestination returns the known paths of each destination
+// as the peer with the given id and AS sees them, best path first.
+// Destinations with no such path are skipped.
+func (t *Table) GetKnownPathListByDestination(id string, as uint32) [][]*Path {
+	var lists [][]*Path
+
+	shards := t.destinations.loadShards()
+	for i := range shards {
+		shard := &shards[i]
+		shard.mu.RLock()
+		for dest := range shard.all() {
+			if l := dest.GetKnownPathList(id, as); len(l) > 0 {
+				lists = append(lists, l)
+			}
+		}
+		shard.mu.RUnlock()
+	}
+	return lists
+}
+
+// GetKnownPathListByRT returns the known paths of each destination that has
+// a path with the Route Target rt, as the peer with the given id and AS sees
+// them, best path first. Each list holds all paths of the destination, not
+// only the paths with rt. Destinations with no such path are skipped.
+func (t *Table) GetKnownPathListByRT(id string, as uint32, rt bgp.ExtendedCommunityInterface) [][]*Path {
+	var lists [][]*Path
+	for _, dst := range t.vpnIdx.destinations(rt) {
+		shard := t.destinations.getShard(dst.nlri)
+		if shard == nil {
+			continue
+		}
+		shard.mu.RLock()
+		l := dst.GetKnownPathList(id, as)
+		shard.mu.RUnlock()
+		if len(l) > 0 {
+			lists = append(lists, l)
+		}
+	}
+	return lists
+}
+
 func (t *Table) GetKnownPathListWithMac(id string, as uint32, rt bgp.ExtendedCommunityInterface, mac net.HardwareAddr, onlyBest bool) []*Path {
+	rtKey, err := macRouteTargetKey(rt)
+	if err != nil {
+		return nil
+	}
+	key := macKeyHash(rtKey, mac)
 	var paths []*Path
-	dests := t.macIndex.Get(rt, mac)
+	dests := t.macIndex.destinations(key)
 
 	// For each destination, lock its shard before accessing
 	for _, dst := range dests {
@@ -870,6 +987,12 @@ func (t *Table) GetKnownPathListWithMac(id string, as uint32, rt bgp.ExtendedCom
 			continue
 		}
 		shard.mu.RLock()
+		// A path may have lost the requested RT while the lookup waited for
+		// the shard lock. Recheck the membership before reading its paths.
+		if !t.macIndex.contains(key, dst) {
+			shard.mu.RUnlock()
+			continue
+		}
 		if onlyBest {
 			path := dst.GetBestPath(id, as)
 			if path != nil {
@@ -892,6 +1015,44 @@ func mustIPAddrPrefix(prefix netip.Prefix) *bgp.IPAddrPrefix {
 		panic("mustIPAddrPrefix called with invalid prefix: " + err.Error())
 	}
 	return nlri
+}
+
+// checkLookupFamily returns an error when key, an address or a prefix, is
+// not of the IPv4 or IPv6 family f, unicast or labeled unicast. An IPv4
+// address on an IPv6 table would give a prefix longer than the address. A
+// key that does not parse is left to the lookup, which reports it.
+func checkLookupFamily(f bgp.Family, key string) error {
+	addr, err := netip.ParseAddr(key)
+	if err != nil {
+		prefix, err := netip.ParsePrefix(key)
+		if err != nil {
+			return nil
+		}
+		addr = prefix.Addr()
+	}
+	if addr.Is4() != isIPv4LookupFamily(f) {
+		return fmt.Errorf("%s does not match the %s family", key, f)
+	}
+	return nil
+}
+
+func isIPv4LookupFamily(f bgp.Family) bool {
+	return f == bgp.RF_IPv4_UC || f == bgp.RF_IPv4_MPLS
+}
+
+// lookupNLRI is the NLRI a prefix-string lookup reads in a unicast or
+// labeled-unicast table. A labeled destination is keyed by its prefix, so
+// the label stack is left empty.
+func lookupNLRI(f bgp.Family, prefix netip.Prefix) bgp.NLRI {
+	switch f {
+	case bgp.RF_IPv4_MPLS, bgp.RF_IPv6_MPLS:
+		nlri, err := bgp.NewLabeledIPAddrPrefix(prefix, *bgp.NewMPLSLabelStack())
+		if err != nil {
+			panic("lookupNLRI called with invalid prefix: " + err.Error())
+		}
+		return nlri
+	}
+	return mustIPAddrPrefix(prefix)
 }
 
 // ContainsCIDR checks if one IPNet is a subnet of another.
@@ -927,9 +1088,12 @@ func (t *Table) Select(option ...TableSelectOption) (*Table, error) {
 
 	if len(prefixes) != 0 {
 		switch t.Family {
-		case bgp.RF_IPv4_UC, bgp.RF_IPv6_UC:
+		case bgp.RF_IPv4_UC, bgp.RF_IPv6_UC, bgp.RF_IPv4_MPLS, bgp.RF_IPv6_MPLS:
 			for _, p := range prefixes {
 				key := p.Prefix
+				if err := checkLookupFamily(t.Family, key); err != nil {
+					return nil, err
+				}
 				switch p.LookupOption {
 				case apiutil.LOOKUP_LONGER:
 					ds, err := t.GetLongerPrefixDestinations(key)
@@ -947,7 +1111,7 @@ func (t *Table) Select(option ...TableSelectOption) (*Table, error) {
 						return nil, err
 					}
 					for i := prefix.Bits(); i >= 0; i-- {
-						nlri := mustIPAddrPrefix(netip.PrefixFrom(prefix.Addr(), i))
+						nlri := lookupNLRI(t.Family, netip.PrefixFrom(prefix.Addr(), i))
 						if d := t.SelectDestination(nlri, dOption); d != nil {
 							r.setDestination(d)
 						}
@@ -955,11 +1119,11 @@ func (t *Table) Select(option ...TableSelectOption) (*Table, error) {
 				default:
 					if addr, err := netip.ParseAddr(key); err == nil {
 						masklen := 32
-						if t.Family == bgp.RF_IPv6_UC {
+						if !isIPv4LookupFamily(t.Family) {
 							masklen = 128
 						}
 						for i := masklen; i >= 0; i-- {
-							nlri := mustIPAddrPrefix(netip.PrefixFrom(addr, i))
+							nlri := lookupNLRI(t.Family, netip.PrefixFrom(addr, i))
 							if d := t.SelectDestination(nlri, dOption); d != nil {
 								r.setDestination(d)
 								break
@@ -970,7 +1134,7 @@ func (t *Table) Select(option ...TableSelectOption) (*Table, error) {
 						if err != nil {
 							return nil, err
 						}
-						nlri := mustIPAddrPrefix(prefix)
+						nlri := lookupNLRI(t.Family, prefix)
 						if d := t.SelectDestination(nlri, dOption); d != nil {
 							r.setDestination(d)
 						}
@@ -1106,14 +1270,12 @@ func (t *Table) Select(option ...TableSelectOption) (*Table, error) {
 		for i := range shards {
 			shard := &shards[i]
 			shard.mu.RLock()
-			for _, dests := range shard.mp {
-				for _, dest := range dests {
-					if d := dest.Select(dOption); d != nil {
-						// setDestination expects to receive destinations that can be
-						// safely stored (snapshots or newly created). Since Select()
-						// returns a new destination, this is safe.
-						r.setDestination(d)
-					}
+			for dest := range shard.all() {
+				if d := dest.Select(dOption); d != nil {
+					// setDestination expects to receive destinations that can be
+					// safely stored (snapshots or newly created). Since Select()
+					// returns a new destination, this is safe.
+					r.setDestination(d)
 				}
 			}
 			shard.mu.RUnlock()
@@ -1156,27 +1318,23 @@ func (t *Table) Info(option ...TableInfoOptions) *TableInfo {
 	for i := range shards {
 		shard := &shards[i]
 		shard.mu.RLock()
-		for _, dests := range shard.mp {
-			if len(dests) > 1 {
-				numC += len(dests) - 1
-			}
-			for _, d := range dests {
-				paths := d.GetKnownPathList(id, as)
-				n := len(paths)
+		numC += shard.numCollisions()
+		for d := range shard.all() {
+			paths := d.GetKnownPathList(id, as)
+			n := len(paths)
 
-				if vrf != nil {
-					ps := make([]*Path, 0, len(paths))
-					for _, p := range paths {
-						if CanImportToVrf(vrf, p) {
-							ps = append(ps, p.ToLocal())
-						}
+			if vrf != nil {
+				ps := make([]*Path, 0, len(paths))
+				for _, p := range paths {
+					if CanImportToVrf(vrf, p) {
+						ps = append(ps, p.ToLocal())
 					}
-					n = len(ps)
 				}
-				if n != 0 {
-					numD++
-					numP += n
-				}
+				n = len(ps)
+			}
+			if n != 0 {
+				numD++
+				numP += n
 			}
 		}
 		shard.mu.RUnlock()

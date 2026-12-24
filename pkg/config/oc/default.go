@@ -112,6 +112,11 @@ func setDefaultNeighborConfigValuesWithViper(v *viper.Viper, n *Neighbor, g *Glo
 	if !n.State.NeighborAddress.IsValid() {
 		n.State.NeighborAddress = n.Config.NeighborAddress
 	}
+	// An IPv4-mapped IPv6 address such as ::ffff:192.0.2.2 names an IPv4
+	// peer, and the session runs over IPv4. Keep the IPv4 form, since the
+	// peer map and the MRT writer compare this address with addresses
+	// taken from the socket.
+	n.State.NeighborAddress = n.State.NeighborAddress.Unmap()
 
 	n.State.PeerAs = n.Config.PeerAs
 	n.AsPathOptions.State.AllowOwnAs = n.AsPathOptions.Config.AllowOwnAs
@@ -261,8 +266,13 @@ func setDefaultNeighborConfigValuesWithViper(v *viper.Viper, n *Neighbor, g *Glo
 		n.RouteReflector.State.RouteReflectorClusterId = clusterId
 	}
 	if n.Bfd.Config.Port == 0 {
-		// RFC 5881: BFD control packets port
-		n.Bfd.Config.Port = 3784
+		if n.Bfd.Config.Multihop {
+			// RFC 5883: multihop BFD control packets port
+			n.Bfd.Config.Port = 4784
+		} else {
+			// RFC 5881: BFD control packets port
+			n.Bfd.Config.Port = 3784
+		}
 	}
 	if n.Bfd.Config.DetectionMultiplier == 0 {
 		n.Bfd.Config.DetectionMultiplier = 3
@@ -566,7 +576,7 @@ func OverwriteNeighborConfigWithPeerGroup(c *Neighbor, pg *PeerGroup) error {
 	overwriteConfig(&c.RouteReflector.Config, &pg.RouteReflector.Config, "neighbor.route-reflector.config", v, configured)
 	overwriteConfig(&c.AsPathOptions.Config, &pg.AsPathOptions.Config, "neighbor.as-path-options.config", v, configured)
 	overwriteConfig(&c.AddPaths.Config, &pg.AddPaths.Config, "neighbor.add-paths.config", v, configured)
-	overwriteConfig(&c.GracefulRestart.Config, &pg.GracefulRestart.Config, "neighbor.gradeful-restart.config", v, configured)
+	overwriteConfig(&c.GracefulRestart.Config, &pg.GracefulRestart.Config, "neighbor.graceful-restart.config", v, configured)
 	overwriteConfig(&c.ApplyPolicy.Config, &pg.ApplyPolicy.Config, "neighbor.apply-policy.config", v, configured)
 	overwriteConfig(&c.UseMultiplePaths.Config, &pg.UseMultiplePaths.Config, "neighbor.use-multiple-paths.config", v, configured)
 	overwriteConfig(&c.RouteServer.Config, &pg.RouteServer.Config, "neighbor.route-server.config", v, configured)

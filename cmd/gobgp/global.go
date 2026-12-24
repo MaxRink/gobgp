@@ -1151,11 +1151,13 @@ func parseEvpnIPMSIArgs(args []string) (bgp.NLRI, []string, error) {
 		extcomms = append(extcomms, "encap", m["encap"][0])
 	}
 
+	//nolint:staticcheck // removed in v5 (issue #3803)
 	r := &bgp.EVPNIPMSIRoute{
 		RD:   rd,
 		ETag: etag,
 		EC:   ec,
 	}
+	//nolint:staticcheck // removed in v5 (issue #3803)
 	return bgp.NewEVPNNLRI(bgp.EVPN_I_PMSI, r), extcomms, nil
 }
 
@@ -2480,7 +2482,7 @@ func parseLsLinkNLRIType(args []string) (bgp.NLRI, *bgp.PathAttributeLs, error) 
 				SIDs:             []netip.Addr{netip.AddrFrom16([16]byte(sid.To16()))},
 			}
 			if srv6Structure != nil {
-				lsTLV.Srv6SIDStructure = *bgp.NewLsTLVSrv6SIDStructure(srv6Structure)
+				lsTLV.SubTLVs = append(lsTLV.SubTLVs, bgp.NewLsTLVSrv6SIDStructure(srv6Structure))
 			}
 			tlvs = append(tlvs, lsTLV)
 			length += uint16(lsTLV.Len())
@@ -4214,6 +4216,7 @@ func newGlobalCmd() *cobra.Command {
 
 	ribCmd.PersistentFlags().StringVarP(&subOpts.AddressFamily, "address-family", "a", "", "address family")
 	ribCmd.PersistentFlags().Uint64VarP(&subOpts.BatchSize, "batch-size", "b", 0, "Size of the temporary buffer in the server memory. Zero is unlimited (default)")
+	ribCmd.Flags().BoolVar(&showPathID, "show-path-id", false, "show identifier and local_identifier of each path")
 
 	for _, v := range []string{cmdAdd, cmdDel} {
 		cmd := &cobra.Command{

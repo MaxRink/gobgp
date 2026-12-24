@@ -59,7 +59,7 @@ func TestSetPeerPolicyAtomic(t *testing.T) {
 			for _, dir := range []PolicyDirection{POLICY_DIRECTION_IMPORT, POLICY_DIRECTION_EXPORT} {
 				def, ps, err := r.GetPolicyAssignment("peer", dir)
 				require.NoError(t, err)
-				require.Equal(t, ROUTE_TYPE_ACCEPT, def)
+				require.Equal(t, ROUTE_TYPE_NONE, def, "implicit accept is not stored as an explicit assignment default")
 				require.Equal(t, []*Policy{r.policyMap["new"]}, ps)
 			}
 		})
@@ -209,6 +209,101 @@ func TestDeletePolicyUnknownStatement(t *testing.T) {
 
 	assert.Len(t, r.GetPolicy("p1")[0].Statements, 1)
 	assert.Len(t, r.GetStatement("st1"), 0)
+}
+
+func TestRegularPeerPolicyDirections(t *testing.T) {
+	r := NewRoutingPolicy(logger)
+	require.NoError(t, r.Initialize())
+	c := oc.ApplyPolicy{Config: oc.ApplyPolicyConfig{DefaultImportPolicy: oc.DEFAULT_POLICY_TYPE_REJECT_ROUTE}}
+	require.NoError(t, r.SetPeerPolicy("192.0.2.1", c))
+	rt, _, err := r.GetPolicyAssignment("192.0.2.1", POLICY_DIRECTION_IMPORT)
+	require.NoError(t, err)
+	require.Equal(t, ROUTE_TYPE_REJECT, rt)
+	rt, policies, err := r.GetPolicyAssignment("192.0.2.1", POLICY_DIRECTION_EXPORT)
+	require.NoError(t, err)
+	require.Equal(t, ROUTE_TYPE_NONE, rt)
+	require.Empty(t, policies)
+	c.Config.DefaultImportPolicy = oc.DEFAULT_POLICY_TYPE_ACCEPT_ROUTE
+	c.Config.ExportPolicyList = []string{"missing"}
+	require.ErrorContains(t, r.SetPeerPolicy("192.0.2.1", c), "not found policy missing")
+	rt, _, err = r.GetPolicyAssignment("192.0.2.1", POLICY_DIRECTION_IMPORT)
+	require.NoError(t, err)
+	require.Equal(t, ROUTE_TYPE_REJECT, rt, "invalid export leaves the import assignment unchanged")
+	require.NoError(t, r.SetPeerPolicy("192.0.2.1", oc.ApplyPolicy{}))
+	rt, policies, err = r.GetPolicyAssignment("192.0.2.1", POLICY_DIRECTION_IMPORT)
+	require.NoError(t, err)
+	require.Equal(t, ROUTE_TYPE_NONE, rt)
+	require.Empty(t, policies)
+}
+
+func TestPolicyAssignmentConfigDefaults(t *testing.T) {
+	r := NewRoutingPolicy(logger)
+	require.NoError(t, r.Initialize())
+	check := func() {
+		t.Helper()
+		for _, dir := range []PolicyDirection{POLICY_DIRECTION_IMPORT, POLICY_DIRECTION_EXPORT} {
+			rt, _, err := r.GetPolicyAssignment(GLOBAL_RIB_NAME, dir)
+			require.NoError(t, err)
+			require.Equal(t, ROUTE_TYPE_ACCEPT, rt, "global resolves an absent assignment to accept")
+			rt, _, err = r.GetPolicyAssignment("192.0.2.1", dir)
+			require.NoError(t, err)
+			require.Equal(t, ROUTE_TYPE_NONE, rt, "regular-peer directions remain unset")
+		}
+	}
+	require.NoError(t, r.SetPeerPolicy(GLOBAL_RIB_NAME, oc.ApplyPolicy{}))
+	require.NoError(t, r.SetPeerPolicy("192.0.2.1", oc.ApplyPolicy{}))
+	check()
+	require.NoError(t, r.Reset(&oc.RoutingPolicy{}, map[string]oc.ApplyPolicy{
+		GLOBAL_RIB_NAME: {}, "192.0.2.1": {},
+	}))
+	check()
+	require.NoError(t, r.AddPolicy(&Policy{Name: "continue"}, false))
+	require.NoError(t, r.SetPeerPolicy("192.0.2.1", oc.ApplyPolicy{Config: oc.ApplyPolicyConfig{
+		ImportPolicyList: []string{"continue"}, DefaultExportPolicy: oc.DEFAULT_POLICY_TYPE_REJECT_ROUTE,
+	}}))
+	rt, policies, err := r.GetPolicyAssignment("192.0.2.1", POLICY_DIRECTION_IMPORT)
+	require.NoError(t, err)
+	require.Equal(t, ROUTE_TYPE_NONE, rt, "an implicit accept default is not stored")
+	require.Len(t, policies, 1)
+	rt, _, err = r.GetPolicyAssignment("192.0.2.1", POLICY_DIRECTION_EXPORT)
+	require.NoError(t, err)
+	require.Equal(t, ROUTE_TYPE_REJECT, rt)
+}
+
+func TestResetUnresolvedPeerPolicy(t *testing.T) {
+	for _, dir := range []PolicyDirection{POLICY_DIRECTION_IMPORT, POLICY_DIRECTION_EXPORT} {
+		t.Run(dir.String(), func(t *testing.T) {
+			r := NewRoutingPolicy(logger)
+			c := oc.ApplyPolicy{Config: oc.ApplyPolicyConfig{
+				ImportPolicyList: []string{"missing"}, ExportPolicyList: []string{"valid"},
+				DefaultImportPolicy: oc.DEFAULT_POLICY_TYPE_ACCEPT_ROUTE,
+				DefaultExportPolicy: oc.DEFAULT_POLICY_TYPE_ACCEPT_ROUTE,
+			}}
+			other := POLICY_DIRECTION_EXPORT
+			if dir == POLICY_DIRECTION_EXPORT {
+				c.Config.ImportPolicyList, c.Config.ExportPolicyList = c.Config.ExportPolicyList, c.Config.ImportPolicyList
+				other = POLICY_DIRECTION_IMPORT
+			}
+			require.NoError(t, r.Reset(&oc.RoutingPolicy{PolicyDefinitions: []oc.PolicyDefinition{{Name: "valid"}}}, map[string]oc.ApplyPolicy{
+				"peer": c, GLOBAL_RIB_NAME: c,
+			}))
+			def, policies, err := r.GetPolicyAssignment("peer", dir)
+			require.NoError(t, err)
+			require.Equal(t, ROUTE_TYPE_REJECT, def)
+			require.Empty(t, policies)
+			for _, id := range []string{"peer", GLOBAL_RIB_NAME} {
+				def, policies, err := r.GetPolicyAssignment(id, other)
+				require.NoError(t, err)
+				require.Equal(t, ROUTE_TYPE_ACCEPT, def, "the valid direction is unchanged")
+				require.Len(t, policies, 1)
+				require.Equal(t, "valid", policies[0].Name)
+			}
+			def, policies, err = r.GetPolicyAssignment(GLOBAL_RIB_NAME, dir)
+			require.NoError(t, err)
+			require.Equal(t, ROUTE_TYPE_ACCEPT, def, "retain the existing global error behavior")
+			require.Empty(t, policies)
+		})
+	}
 }
 
 func TestDeletePeerPolicy(t *testing.T) {
@@ -2890,6 +2985,64 @@ func TestExtCommunityActionSplitsByAttribute(t *testing.T) {
 	assert.Equal(t, "2001:db8::1:100", path.GetIP6ExtCommunities()[0].String())
 }
 
+func TestExtCommunityActionRemoveIgnoresTransitivity(t *testing.T) {
+	// Only the configured patterns decide what is removed. A
+	// non-transitive community is kept when no pattern matches it, and
+	// removed when one does.
+	rt := bgp.NewTwoOctetAsSpecificExtended(bgp.EC_SUBTYPE_ROUTE_TARGET, 65001, 100, true)
+	ntRT := bgp.NewTwoOctetAsSpecificExtended(bgp.EC_SUBTYPE_ROUTE_TARGET, 65001, 100, false)
+	soo := bgp.NewTwoOctetAsSpecificExtended(bgp.EC_SUBTYPE_ROUTE_ORIGIN, 65001, 200, false)
+	other := bgp.NewTwoOctetAsSpecificExtended(bgp.EC_SUBTYPE_ROUTE_TARGET, 65001, 300, true)
+	lb := &bgp.LinkBandwidthExtended{AS: 65001, Bandwidth: 100}
+
+	for _, tt := range []struct {
+		name   string
+		remove string
+		in     []bgp.ExtendedCommunityInterface
+		want   []bgp.ExtendedCommunityInterface
+	}{
+		{
+			name:   "absent route target",
+			remove: "rt:65001:400",
+			in:     []bgp.ExtendedCommunityInterface{rt, soo, other},
+			want:   []bgp.ExtendedCommunityInterface{rt, soo, other},
+		},
+		{
+			name:   "present route target",
+			remove: "rt:65001:100",
+			in:     []bgp.ExtendedCommunityInterface{rt, soo, other},
+			want:   []bgp.ExtendedCommunityInterface{soo, other},
+		},
+		{
+			name:   "non-transitive route target",
+			remove: "rt:65001:100",
+			in:     []bgp.ExtendedCommunityInterface{ntRT, soo, other},
+			want:   []bgp.ExtendedCommunityInterface{soo, other},
+		},
+		{
+			name:   "non-transitive link bandwidth",
+			remove: "lb:65001:100",
+			in:     []bgp.ExtendedCommunityInterface{rt, lb},
+			want:   []bgp.ExtendedCommunityInterface{rt},
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			a, err := NewExtCommunityAction(oc.SetExtCommunity{
+				Options: "remove",
+				SetExtCommunityMethod: oc.SetExtCommunityMethod{
+					CommunitiesList: []string{tt.remove},
+				},
+			})
+			require.NoError(t, err)
+			attr := bgp.NewPathAttributeExtendedCommunities(tt.in)
+			path := NewPath(bgp.RF_IPv4_UC, nil, bgp.PathNLRI{}, false, []bgp.PathAttributeInterface{attr}, time.Time{}, false)
+			got, err := a.Apply(path, nil)
+			require.NoError(t, err)
+			assert.Equal(t, tt.want, got.GetExtCommunities())
+		})
+	}
+}
+
 func TestExtCommunityActionReplaceKeepsAttributesSeparate(t *testing.T) {
 	// Each list replaces only its own attribute. Replacing with 8-octet
 	// communities alone must not leave a stale IPv6 attribute behind, and
@@ -3157,9 +3310,11 @@ func TestExtCommunityConditionEvaluate(t *testing.T) {
 	assert.Equal(t, true, p1.Evaluate(path1, nil))
 	assert.Equal(t, true, p2.Evaluate(path1, nil))
 	assert.Equal(t, true, p3.Evaluate(path1, nil))
-	assert.Equal(t, false, p4.Evaluate(path1, nil))
-	assert.Equal(t, false, p5.Evaluate(path1, nil))
-	assert.Equal(t, false, p6.Evaluate(path1, nil))
+	// The communities that p4, p5 and p6 match have the T bit set. The
+	// condition does not look at the T bit.
+	assert.Equal(t, true, p4.Evaluate(path1, nil))
+	assert.Equal(t, true, p5.Evaluate(path1, nil))
+	assert.Equal(t, true, p6.Evaluate(path1, nil))
 	assert.Equal(t, true, p7.Evaluate(path1, nil))
 	assert.Equal(t, true, p8.Evaluate(path1, nil))
 	assert.Equal(t, true, p9.Evaluate(path1, nil))
@@ -3168,6 +3323,250 @@ func TestExtCommunityConditionEvaluate(t *testing.T) {
 	assert.Equal(t, true, p13.Evaluate(path1, nil))
 	assert.Equal(t, false, p14.Evaluate(path1, nil))
 	assert.Equal(t, false, p15.Evaluate(path1, nil))
+}
+
+func TestExtCommunityDottedValueIsLiteral(t *testing.T) {
+	// A four-octet AS specific community is shown as asdot, so RT:1.0:100
+	// is the route target of AS 65536. The dot must not match RT:100:100.
+	as2 := &bgp.TwoOctetAsSpecificExtended{SubType: bgp.EC_SUBTYPE_ROUTE_TARGET, AS: 100, LocalAdmin: 100, IsTransitive: true}
+	as4 := &bgp.FourOctetAsSpecificExtended{SubType: bgp.EC_SUBTYPE_ROUTE_TARGET, AS: 65536, LocalAdmin: 100, IsTransitive: true}
+	newPath := func(ec bgp.ExtendedCommunityInterface) *Path {
+		nlri, _ := bgp.NewIPAddrPrefix(netip.MustParsePrefix("10.10.0.0/24"))
+		attrs := []bgp.PathAttributeInterface{
+			bgp.NewPathAttributeOrigin(0),
+			bgp.NewPathAttributeExtendedCommunities([]bgp.ExtendedCommunityInterface{ec}),
+		}
+		return NewPath(bgp.RF_IPv4_UC, &PeerInfo{AS: 65001}, bgp.PathNLRI{NLRI: nlri}, false, attrs, time.Now(), false)
+	}
+
+	s, err := NewExtCommunitySet(oc.ExtCommunitySet{
+		ExtCommunitySetName: "asdot",
+		ExtCommunityList:    []string{"RT:1.0:100"},
+	})
+	require.NoError(t, err)
+	c, err := NewExtCommunityCondition(oc.MatchExtCommunitySet{
+		ExtCommunitySet: "asdot",
+		MatchSetOptions: oc.MATCH_SET_OPTIONS_TYPE_ANY,
+	})
+	require.NoError(t, err)
+	c.set = s
+	assert.True(t, c.Evaluate(newPath(as4), nil))
+	assert.False(t, c.Evaluate(newPath(as2), nil))
+
+	a, err := NewExtCommunityAction(oc.SetExtCommunity{
+		Options:               "remove",
+		SetExtCommunityMethod: oc.SetExtCommunityMethod{CommunitiesList: []string{"RT:1.0:100"}},
+	})
+	require.NoError(t, err)
+	p, err := a.Apply(newPath(as2), nil)
+	require.NoError(t, err)
+	assert.Equal(t, []bgp.ExtendedCommunityInterface{as2}, p.GetExtCommunities())
+}
+
+func TestExtCommunityAsplainLiteral(t *testing.T) {
+	// RT:65536:100 creates a four-octet AS specific community, which is
+	// shown as 1.0:100. A set entry and a remove action written in asplain
+	// must match it.
+	as4 := &bgp.FourOctetAsSpecificExtended{SubType: bgp.EC_SUBTYPE_ROUTE_TARGET, AS: 65536, LocalAdmin: 100, IsTransitive: true}
+	created, err := ParseExtCommunity("RT:65536:100")
+	require.NoError(t, err)
+	require.Equal(t, as4, created)
+
+	newPath := func(ec bgp.ExtendedCommunityInterface) *Path {
+		nlri, _ := bgp.NewIPAddrPrefix(netip.MustParsePrefix("10.10.0.0/24"))
+		attrs := []bgp.PathAttributeInterface{
+			bgp.NewPathAttributeOrigin(0),
+			bgp.NewPathAttributeExtendedCommunities([]bgp.ExtendedCommunityInterface{ec}),
+		}
+		return NewPath(bgp.RF_IPv4_UC, &PeerInfo{AS: 65001}, bgp.PathNLRI{NLRI: nlri}, false, attrs, time.Now(), false)
+	}
+
+	s, err := NewExtCommunitySet(oc.ExtCommunitySet{
+		ExtCommunitySetName: "asplain",
+		ExtCommunityList:    []string{"RT:65536:100"},
+	})
+	require.NoError(t, err)
+	c, err := NewExtCommunityCondition(oc.MatchExtCommunitySet{
+		ExtCommunitySet: "asplain",
+		MatchSetOptions: oc.MATCH_SET_OPTIONS_TYPE_ANY,
+	})
+	require.NoError(t, err)
+	c.set = s
+	assert.True(t, c.Evaluate(newPath(as4), nil))
+
+	a, err := NewExtCommunityAction(oc.SetExtCommunity{
+		Options:               "remove",
+		SetExtCommunityMethod: oc.SetExtCommunityMethod{CommunitiesList: []string{"RT:65536:100"}},
+	})
+	require.NoError(t, err)
+	p, err := a.Apply(newPath(as4), nil)
+	require.NoError(t, err)
+	assert.Empty(t, p.GetExtCommunities())
+}
+
+func TestParseExtCommunityRegexpLiteral(t *testing.T) {
+	for _, tt := range []struct {
+		arg  string
+		want string
+	}{
+		{"rt:65001:100", "^65001:100$"},
+		{"rt:100:70000", "^100:70000$"},
+		{"rt:065001:100", "^65001:100$"},
+		{"rt:65536:100", `^1\.0:100$`},
+		{"rt:1.0:100", `^1\.0:100$`},
+		{"rt:0.100:100", `^0\.100:100$`},
+		{"soo:10.0.0.1:300", `^10\.0\.0\.1:300$`},
+		// Not literal values: compiled as before.
+		{"rt:^65001:100$", "^65001:100$"},
+		{"rt:6[0-9]+:[0-9]+", "6[0-9]+:[0-9]+"},
+		{"rt:1+0:100", "1+0:100"},
+		{"lb:65001:125000", "^65001:125000$"},
+	} {
+		_, exp, err := ParseExtCommunityRegexp(tt.arg)
+		require.NoError(t, err, tt.arg)
+		assert.Equal(t, tt.want, exp.String(), tt.arg)
+	}
+
+	for _, arg := range []string{
+		"rt:65536:70000",
+		"rt:4294967296:100",
+		"rt:70000.0:100",
+		"rt:1.2.3:100",
+		"rt:256.0.0.1:100",
+		"soo:10.0.0.1:70000",
+	} {
+		_, _, err := ParseExtCommunityRegexp(arg)
+		assert.Error(t, err, arg)
+	}
+}
+
+func TestExtCommunityLinkBandwidthCondition(t *testing.T) {
+	// A received Link Bandwidth community is a LinkBandwidthExtended, not
+	// a TwoOctetAsSpecificExtended. Every lb: pattern must match it.
+	newPath := func(ec bgp.ExtendedCommunityInterface) *Path {
+		nlri, _ := bgp.NewIPAddrPrefix(netip.MustParsePrefix("10.10.0.0/24"))
+		attrs := []bgp.PathAttributeInterface{
+			bgp.NewPathAttributeOrigin(0),
+			bgp.NewPathAttributeExtendedCommunities([]bgp.ExtendedCommunityInterface{ec}),
+		}
+		return NewPath(bgp.RF_IPv4_UC, &PeerInfo{AS: 65001}, bgp.PathNLRI{NLRI: nlri}, false, attrs, time.Now(), false)
+	}
+	transitive := newPath(&bgp.LinkBandwidthExtended{AS: 65001, Bandwidth: 125000, IsTransitive: true})
+	nonTransitive := newPath(&bgp.LinkBandwidthExtended{AS: 65001, Bandwidth: 125000})
+
+	for _, tt := range []struct {
+		pattern string
+		want    bool
+	}{
+		{"lb:65001:125000", true},
+		{"lb:^65001:125000$", true},
+		{`lb:^65001:\d+$`, true},
+		{"lb:^65001:.*$", true},
+		{"lb:65001:125.*", true},
+		{"lb:65001:1", false},
+		{"lb:^65002:.*$", false},
+	} {
+		s, err := NewExtCommunitySet(oc.ExtCommunitySet{
+			ExtCommunitySetName: "lb",
+			ExtCommunityList:    []string{tt.pattern},
+		})
+		require.NoError(t, err)
+		for _, opt := range []oc.MatchSetOptionsType{oc.MATCH_SET_OPTIONS_TYPE_ANY, oc.MATCH_SET_OPTIONS_TYPE_ALL} {
+			c, err := NewExtCommunityCondition(oc.MatchExtCommunitySet{
+				ExtCommunitySet: "lb",
+				MatchSetOptions: opt,
+			})
+			require.NoError(t, err)
+			c.set = s
+			assert.Equal(t, tt.want, c.Evaluate(transitive, nil), "%s %s", tt.pattern, opt)
+			// The condition does not look at the T bit.
+			assert.Equal(t, tt.want, c.Evaluate(nonTransitive, nil), "%s %s", tt.pattern, opt)
+		}
+	}
+}
+
+func TestExtCommunityConditionIgnoresTransitivity(t *testing.T) {
+	// A pattern matches a community with the T bit set in the same way as
+	// one without it. The ANY and INVERT options use the index for a
+	// two-octet AS specific community, and ALL uses the matcher loop, so
+	// all three are checked.
+	newPath := func(ec bgp.ExtendedCommunityInterface) *Path {
+		nlri, _ := bgp.NewIPAddrPrefix(netip.MustParsePrefix("10.10.0.0/24"))
+		attrs := []bgp.PathAttributeInterface{
+			bgp.NewPathAttributeOrigin(0),
+			bgp.NewPathAttributeExtendedCommunities([]bgp.ExtendedCommunityInterface{ec}),
+		}
+		return NewPath(bgp.RF_IPv4_UC, &PeerInfo{AS: 65001}, bgp.PathNLRI{NLRI: nlri}, false, attrs, time.Now(), false)
+	}
+
+	for _, tt := range []struct {
+		name    string
+		pattern string
+		ec      bgp.ExtendedCommunityInterface
+		want    bool
+	}{
+		{
+			name:    "two-octet AS exact",
+			pattern: "rt:65001:100",
+			ec:      bgp.NewTwoOctetAsSpecificExtended(bgp.EC_SUBTYPE_ROUTE_TARGET, 65001, 100, false),
+			want:    true,
+		},
+		{
+			name:    "two-octet AS regexp",
+			pattern: "rt:^65001:.*$",
+			ec:      bgp.NewTwoOctetAsSpecificExtended(bgp.EC_SUBTYPE_ROUTE_TARGET, 65001, 100, false),
+			want:    true,
+		},
+		{
+			name:    "two-octet AS no match",
+			pattern: "rt:65001:200",
+			ec:      bgp.NewTwoOctetAsSpecificExtended(bgp.EC_SUBTYPE_ROUTE_TARGET, 65001, 100, false),
+			want:    false,
+		},
+		{
+			name:    "four-octet AS",
+			pattern: "rt:4200000001:100",
+			ec:      bgp.NewFourOctetAsSpecificExtended(bgp.EC_SUBTYPE_ROUTE_TARGET, 4200000001, 100, false),
+			want:    true,
+		},
+		{
+			name:    "ipv4 address",
+			pattern: "rt:10.0.0.1:100",
+			ec:      mustIPv4AddressSpecificExtended(t, "10.0.0.1", 100, false),
+			want:    true,
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			ecType, _ := tt.ec.GetTypes()
+			require.NotZero(t, ecType&0x40, "the community must have the T bit set")
+			path := newPath(tt.ec)
+			s, err := NewExtCommunitySet(oc.ExtCommunitySet{
+				ExtCommunitySetName: "ecs",
+				ExtCommunityList:    []string{tt.pattern},
+			})
+			require.NoError(t, err)
+			for _, opt := range []oc.MatchSetOptionsType{oc.MATCH_SET_OPTIONS_TYPE_ANY, oc.MATCH_SET_OPTIONS_TYPE_ALL, oc.MATCH_SET_OPTIONS_TYPE_INVERT} {
+				c, err := NewExtCommunityCondition(oc.MatchExtCommunitySet{
+					ExtCommunitySet: "ecs",
+					MatchSetOptions: opt,
+				})
+				require.NoError(t, err)
+				c.set = s
+				want := tt.want
+				if opt == oc.MATCH_SET_OPTIONS_TYPE_INVERT {
+					want = !want
+				}
+				assert.Equal(t, want, c.Evaluate(path, nil), "%s", opt)
+			}
+		})
+	}
+}
+
+func mustIPv4AddressSpecificExtended(t *testing.T, addr string, localAdmin uint16, isTransitive bool) bgp.ExtendedCommunityInterface {
+	t.Helper()
+	ec, err := bgp.NewIPv4AddressSpecificExtended(bgp.EC_SUBTYPE_ROUTE_TARGET, netip.MustParseAddr(addr), localAdmin, isTransitive)
+	require.NoError(t, err)
+	return ec
 }
 
 func TestExtCommunityConditionEvaluateWithOtherCondition(t *testing.T) {
@@ -3965,6 +4364,79 @@ func createAs4Value(s string) uint32 {
 	return uint32(upper<<16 | lower)
 }
 
+func TestNeighborSetZone(t *testing.T) {
+	for _, tt := range []struct {
+		in   string
+		want string
+	}{
+		{"10.0.0.1", "10.0.0.1/32"},
+		{"10.0.0.1/24", "10.0.0.0/24"},
+		{"fe80::1", "fe80::1/128"},
+		{"fe80::1%eth0", "fe80::1%eth0/128"},
+		{"fe80::1%eth0/128", "fe80::1%eth0/128"},
+		{"fe80::%eth0/10", "fe80::%eth0/10"},
+		{"fe80::1%eth0/64", "fe80::%eth0/64"},
+	} {
+		ns, err := NewNeighborSet(oc.NeighborSet{NeighborSetName: "ns", NeighborInfoList: []string{tt.in}})
+		require.NoError(t, err, tt.in)
+		assert.Equal(t, []string{tt.want}, ns.List(), tt.in)
+
+		// The output is accepted again and gives the same entry.
+		ns2, err := NewNeighborSetFromApiStruct("ns", ns.List())
+		require.NoError(t, err, tt.in)
+		assert.Equal(t, ns.List(), ns2.List(), tt.in)
+	}
+
+	for _, in := range []string{
+		"fe80::1%",
+		"fe80::1%/128",
+		"fe80::1/128%eth0",
+		"10.0.0.1%eth0",
+		"2001:db8::1%eth0",
+		"fe80::%eth0/8",
+		"::ffff:169.254.0.1%eth0",
+	} {
+		_, err := NewNeighborSet(oc.NeighborSet{NeighborSetName: "ns", NeighborInfoList: []string{in}})
+		assert.Error(t, err, in)
+		_, err = NewNeighborSetFromApiStruct("ns", []string{in})
+		assert.Error(t, err, in)
+	}
+
+	// Removing an entry without a zone keeps the entry with a zone.
+	ns, err := NewNeighborSet(oc.NeighborSet{NeighborSetName: "ns", NeighborInfoList: []string{"fe80::1", "fe80::1%eth0"}})
+	require.NoError(t, err)
+	del, err := NewNeighborSet(oc.NeighborSet{NeighborSetName: "ns", NeighborInfoList: []string{"fe80::1"}})
+	require.NoError(t, err)
+	require.NoError(t, ns.Remove(del))
+	assert.Equal(t, []string{"fe80::1%eth0/128"}, ns.List())
+}
+
+func TestNeighborConditionZone(t *testing.T) {
+	nlri, _ := bgp.NewIPAddrPrefix(netip.MustParsePrefix("10.0.0.0/24"))
+	attrs := []bgp.PathAttributeInterface{bgp.NewPathAttributeOrigin(0)}
+	match := func(entries []string, option MatchOption, neighbor string) bool {
+		ns, err := NewNeighborSet(oc.NeighborSet{NeighborSetName: "ns", NeighborInfoList: entries})
+		require.NoError(t, err)
+		cond := &NeighborCondition{set: ns, option: option}
+		src := &PeerInfo{Address: netip.MustParseAddr(neighbor)}
+		path := NewPath(bgp.RF_IPv4_UC, src, bgp.PathNLRI{NLRI: nlri}, false, attrs, time.Now(), false)
+		return cond.Evaluate(path, &PolicyOptions{Info: src})
+	}
+
+	// An entry with a zone matches only the neighbor on that interface.
+	assert.True(t, match([]string{"fe80::1%eth0"}, MATCH_OPTION_ANY, "fe80::1%eth0"))
+	assert.False(t, match([]string{"fe80::1%eth0"}, MATCH_OPTION_ANY, "fe80::1%eth1"))
+	assert.False(t, match([]string{"fe80::1%eth0"}, MATCH_OPTION_ANY, "fe80::1"))
+	assert.True(t, match([]string{"fe80::%eth0/10"}, MATCH_OPTION_ANY, "fe80::2%eth0"))
+	assert.False(t, match([]string{"fe80::1%eth0"}, MATCH_OPTION_INVERT, "fe80::1%eth0"))
+	assert.True(t, match([]string{"fe80::1%eth0"}, MATCH_OPTION_INVERT, "fe80::1%eth1"))
+
+	// An entry without a zone matches the neighbor on any interface.
+	assert.True(t, match([]string{"fe80::1"}, MATCH_OPTION_ANY, "fe80::1%eth0"))
+	assert.True(t, match([]string{"fe80::1"}, MATCH_OPTION_ANY, "fe80::1%eth1"))
+	assert.True(t, match([]string{"fe80::1"}, MATCH_OPTION_ANY, "fe80::1"))
+}
+
 func TestPrefixSetOperation(t *testing.T) {
 	// tryp to create prefixset with multiple families
 	p1 := oc.Prefix{
@@ -4461,6 +4933,58 @@ func TestNewSingleAsPathMatch(t *testing.T) {
 	assert.Equal(t, r.mode, ONLY)
 }
 
+func TestSingleAsPathMatchIncludeSegments(t *testing.T) {
+	makePath := func(params ...bgp.AsPathParamInterface) *Path {
+		pattrs := []bgp.PathAttributeInterface{bgp.NewPathAttributeAsPath(params)}
+		return NewPath(bgp.RF_IPv4_UC, nil, bgp.PathNLRI{}, false, pattrs, time.Time{}, false)
+	}
+	tests := []struct {
+		name   string
+		path   *Path
+		result bool
+	}{
+		{
+			name:   "as-sequence",
+			path:   makePath(bgp.NewAs4PathParam(bgp.BGP_ASPATH_ATTR_TYPE_SEQ, []uint32{64512, 65100, 64999})),
+			result: true,
+		},
+		{
+			name: "as-set",
+			path: makePath(
+				bgp.NewAs4PathParam(bgp.BGP_ASPATH_ATTR_TYPE_SEQ, []uint32{64512}),
+				bgp.NewAs4PathParam(bgp.BGP_ASPATH_ATTR_TYPE_SET, []uint32{65100, 64999})),
+			result: true,
+		},
+		{
+			name: "as-confed-sequence",
+			path: makePath(
+				bgp.NewAs4PathParam(bgp.BGP_ASPATH_ATTR_TYPE_CONFED_SEQ, []uint32{65100}),
+				bgp.NewAs4PathParam(bgp.BGP_ASPATH_ATTR_TYPE_SEQ, []uint32{64512})),
+			result: true,
+		},
+		{
+			name: "not-included",
+			path: makePath(
+				bgp.NewAs4PathParam(bgp.BGP_ASPATH_ATTR_TYPE_SEQ, []uint32{64512}),
+				bgp.NewAs4PathParam(bgp.BGP_ASPATH_ATTR_TYPE_SET, []uint32{65101, 64999})),
+			result: false,
+		},
+	}
+
+	// "_65100_" takes the singleAsPathMatch fast path and "(_65100_)" the
+	// regular expression. Both must give the same result.
+	for _, exp := range []string{"_65100_", "(_65100_)"} {
+		s, err := NewAsPathSet(oc.AsPathSet{AsPathSetName: "s", AsPathList: []string{exp}})
+		require.NoError(t, err)
+		c, err := NewAsPathCondition(oc.MatchAsPathSet{AsPathSet: "s", MatchSetOptions: oc.MATCH_SET_OPTIONS_TYPE_ANY})
+		require.NoError(t, err)
+		c.set = s
+		for _, tt := range tests {
+			assert.Equal(t, tt.result, c.Evaluate(tt.path, nil), "%s %s", exp, tt.name)
+		}
+	}
+}
+
 func BenchmarkPrefixConditionEvaluate(b *testing.B) {
 	rt, _ := bgp.ParseRouteTarget("65000:100")
 	cases := []struct {
@@ -4678,4 +5202,172 @@ func TestPrefixSetMatchEVPN(t *testing.T) {
 			assert.Equal(t, tt.want, tt.cond.Evaluate(tt.path, nil))
 		})
 	}
+}
+
+// A statement binds to the defined-set object, so replacing a set must
+// update that object rather than swap it for a new one.
+func TestReplaceDefinedSetUpdatesPolicy(t *testing.T) {
+	mkPath := func(addr string, asn uint16, prefix string, extra ...bgp.PathAttributeInterface) *Path {
+		peer := &PeerInfo{AS: 65001, Address: netip.MustParseAddr(addr)}
+		nh, _ := bgp.NewPathAttributeNextHop(netip.MustParseAddr(addr))
+		attrs := []bgp.PathAttributeInterface{
+			bgp.NewPathAttributeOrigin(0),
+			bgp.NewPathAttributeAsPath([]bgp.AsPathParamInterface{bgp.NewAsPathParam(2, []uint16{asn})}),
+			nh,
+		}
+		attrs = append(attrs, extra...)
+		nlri, _ := bgp.NewIPAddrPrefix(netip.MustParsePrefix(prefix))
+		msg := bgp.NewBGPUpdateMessage(nil, attrs, []bgp.PathNLRI{{NLRI: nlri}})
+		UpdatePathAttrs4ByteAs(logger, msg.Body.(*bgp.BGPUpdate))
+		return ProcessMessage(msg, peer, time.Now(), false)[0]
+	}
+	rt := func(admin uint32) bgp.PathAttributeInterface {
+		return bgp.NewPathAttributeExtendedCommunities([]bgp.ExtendedCommunityInterface{
+			&bgp.TwoOctetAsSpecificExtended{SubType: bgp.EC_SUBTYPE_ROUTE_TARGET, AS: 65001, LocalAdmin: admin, IsTransitive: true},
+		})
+	}
+	const name = "s1"
+
+	// v selects the set contents (0 = original, 1 = replacement) and the
+	// path that matches them.
+	tests := []struct {
+		name string
+		set  func(t *testing.T, v int) DefinedSet
+		cond oc.Conditions
+		path func(v int) *Path
+	}{
+		{
+			name: "prefix",
+			set: func(t *testing.T, v int) DefinedSet {
+				s, err := NewPrefixSet(oc.PrefixSet{
+					PrefixSetName: name,
+					PrefixList:    []oc.Prefix{{IpPrefix: netip.MustParsePrefix([]string{"10.1.0.0/24", "10.2.0.0/24"}[v])}},
+				})
+				require.NoError(t, err)
+				return s
+			},
+			cond: oc.Conditions{MatchPrefixSet: oc.MatchPrefixSet{PrefixSet: name}},
+			path: func(v int) *Path {
+				return mkPath("10.0.0.1", 65001, []string{"10.1.0.0/24", "10.2.0.0/24"}[v])
+			},
+		},
+		{
+			name: "neighbor",
+			set: func(t *testing.T, v int) DefinedSet {
+				s, err := NewNeighborSet(oc.NeighborSet{
+					NeighborSetName:  name,
+					NeighborInfoList: []string{[]string{"10.0.0.1/32", "10.0.0.2/32"}[v]},
+				})
+				require.NoError(t, err)
+				return s
+			},
+			cond: oc.Conditions{MatchNeighborSet: oc.MatchNeighborSet{NeighborSet: name}},
+			path: func(v int) *Path {
+				return mkPath([]string{"10.0.0.1", "10.0.0.2"}[v], 65001, "10.10.0.0/24")
+			},
+		},
+		{
+			name: "as-path",
+			set: func(t *testing.T, v int) DefinedSet {
+				s, err := NewAsPathSet(oc.AsPathSet{
+					AsPathSetName: name,
+					AsPathList:    []string{[]string{"^65001$", "^65002$"}[v]},
+				})
+				require.NoError(t, err)
+				return s
+			},
+			cond: oc.Conditions{BgpConditions: oc.BgpConditions{MatchAsPathSet: oc.MatchAsPathSet{AsPathSet: name}}},
+			path: func(v int) *Path {
+				return mkPath("10.0.0.1", []uint16{65001, 65002}[v], "10.10.0.0/24")
+			},
+		},
+		{
+			name: "community",
+			set: func(t *testing.T, v int) DefinedSet {
+				s, err := NewCommunitySet(oc.CommunitySet{
+					CommunitySetName: name,
+					CommunityList:    []string{[]string{"65001:100", "65001:200"}[v]},
+				})
+				require.NoError(t, err)
+				return s
+			},
+			cond: oc.Conditions{BgpConditions: oc.BgpConditions{MatchCommunitySet: oc.MatchCommunitySet{CommunitySet: name}}},
+			path: func(v int) *Path {
+				return mkPath("10.0.0.1", 65001, "10.10.0.0/24", bgp.NewPathAttributeCommunities([]uint32{
+					stringToCommunityValue([]string{"65001:100", "65001:200"}[v]),
+				}))
+			},
+		},
+		{
+			name: "ext-community",
+			set: func(t *testing.T, v int) DefinedSet {
+				s, err := NewExtCommunitySet(oc.ExtCommunitySet{
+					ExtCommunitySetName: name,
+					ExtCommunityList:    []string{[]string{"RT:65001:100", "RT:65001:200"}[v]},
+				})
+				require.NoError(t, err)
+				return s
+			},
+			cond: oc.Conditions{BgpConditions: oc.BgpConditions{MatchExtCommunitySet: oc.MatchExtCommunitySet{ExtCommunitySet: name}}},
+			path: func(v int) *Path {
+				return mkPath("10.0.0.1", 65001, "10.10.0.0/24", rt([]uint32{100, 200}[v]))
+			},
+		},
+		{
+			name: "large-community",
+			set: func(t *testing.T, v int) DefinedSet {
+				s, err := NewLargeCommunitySet(oc.LargeCommunitySet{
+					LargeCommunitySetName: name,
+					LargeCommunityList:    []string{[]string{"100:1:1", "100:2:2"}[v]},
+				})
+				require.NoError(t, err)
+				return s
+			},
+			cond: oc.Conditions{BgpConditions: oc.BgpConditions{MatchLargeCommunitySet: oc.MatchLargeCommunitySet{LargeCommunitySet: name}}},
+			path: func(v int) *Path {
+				return mkPath("10.0.0.1", 65001, "10.10.0.0/24", bgp.NewPathAttributeLargeCommunities([]*bgp.LargeCommunity{
+					{ASN: 100, LocalData1: uint32(v + 1), LocalData2: uint32(v + 1)},
+				}))
+			},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			r := NewRoutingPolicy(logger)
+			require.NoError(t, r.Reset(&oc.RoutingPolicy{}, nil))
+			require.NoError(t, r.AddDefinedSet(tt.set(t, 0), false))
+
+			st, err := NewStatement(oc.Statement{
+				Name:       "st1",
+				Conditions: tt.cond,
+				Actions:    oc.Actions{RouteDisposition: oc.ROUTE_DISPOSITION_ACCEPT_ROUTE},
+			})
+			require.NoError(t, err)
+			require.NoError(t, r.AddStatement(st))
+			require.NoError(t, r.AddPolicy(&Policy{Name: "p1", Statements: []*Statement{{Name: "st1"}}}, true))
+			require.NoError(t, r.AddPolicyAssignment(GLOBAL_RIB_NAME, POLICY_DIRECTION_IMPORT,
+				[]*oc.PolicyDefinition{{Name: "p1"}}, ROUTE_TYPE_REJECT))
+
+			accepted := func(v int) bool {
+				return r.ApplyPolicy(GLOBAL_RIB_NAME, POLICY_DIRECTION_IMPORT, tt.path(v), nil) != nil
+			}
+			require.True(t, accepted(0), "original set must match its path")
+			require.False(t, accepted(1), "original set must not match the replacement's path")
+
+			require.NoError(t, r.AddDefinedSet(tt.set(t, 1), true))
+
+			assert.False(t, accepted(0), "replaced contents must stop matching")
+			assert.True(t, accepted(1), "replacement contents must match")
+		})
+	}
+}
+
+func TestNewAsPathPrependActionRejectsAs0(t *testing.T) {
+	_, err := NewAsPathPrependAction(oc.SetAsPathPrepend{As: "0", RepeatN: 1})
+	assert.Error(t, err)
+
+	a, err := NewAsPathPrependAction(oc.SetAsPathPrepend{As: "65002", RepeatN: 1})
+	assert.NoError(t, err)
+	assert.NotNil(t, a)
 }

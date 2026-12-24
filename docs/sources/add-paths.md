@@ -25,6 +25,13 @@ In the following example, `send-max = 8` means GoBGP will advertise up to 8
 paths per prefix towards this neighbor and `receive = true` enables to
 receive multiple paths from this neighbor.
 
+GoBGP chooses the paths to advertise in best path order: the best path and
+the next paths, up to `send-max` paths. The paths are chosen before the
+export policy is applied. If the export policy rejects one of them, the next
+path is not advertised in its place. When a better path comes, GoBGP
+advertises it and withdraws the path that is no longer one of the first
+`send-max` paths.
+
 ```toml
 [[neighbors]]
   [neighbors.config]
@@ -167,3 +174,5 @@ r1> gobgp global rib -a ipv4
 *> 192.168.1.0/24       10.0.0.2             65002 65003          HH:mm:ss   [{Origin: ?}]
 *  192.168.1.0/24       10.0.0.2             65002 65004          HH:mm:ss   [{Origin: ?}]
 ```
+
+The default global RIB table does not print ADD-PATH identifiers. `gobgp global rib --show-path-id` adds `ID` (`identifier`, the received or injected path ID) and `LocalID` (`local_identifier`, assigned by GoBGP) so otherwise identical local paths can be told apart. `0` is a real identifier and is printed.

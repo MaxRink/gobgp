@@ -16,9 +16,11 @@
 package table
 
 import (
+	"cmp"
 	"log/slog"
 	"net"
-	"sort"
+	"slices"
+	"strings"
 
 	"github.com/k-sone/critbitgo"
 	"github.com/osrg/gobgp/v4/pkg/config/oc"
@@ -31,6 +33,11 @@ type ROA struct {
 	MaxLen  uint8
 	AS      uint32
 	Src     string
+	// stale is set by MarkStale while the cache sends its records again.
+	// It is the only field that changes after the ROA is added to the
+	// table. Like the table, it is read and written under the lock that
+	// protects the table.
+	stale bool
 }
 
 func NewROA(family int, prefixByte []byte, prefixLen uint8, maxLen uint8, as uint32, src string) *ROA {
@@ -117,26 +124,16 @@ func (rt *ROATable) Add(roa *ROA) {
 	b := rt.getBucket(roa)
 	for _, r := range b.entries {
 		if r.Equal(roa) {
-			// we already have the same one
+			// we already have the same one. The cache sent it
+			// again, so it is not stale.
+			r.stale = false
 			return
 		}
 	}
+	// Do not sort the bucket here. Sorting all the entries on every insert
+	// is slow when a cache sends many VRPs for one prefix. SortROAs sorts
+	// a list for display instead.
 	b.entries = append(b.entries, roa)
-	sort.Slice(b.entries, func(i, j int) bool {
-		r1 := b.entries[i]
-		r2 := b.entries[j]
-
-		if r1.MaxLen < r2.MaxLen {
-			return true
-		} else if r1.MaxLen > r2.MaxLen {
-			return false
-		}
-
-		if r1.AS < r2.AS {
-			return true
-		}
-		return false
-	})
 }
 
 func (rt *ROATable) Delete(roa *ROA) {
@@ -158,14 +155,46 @@ func (rt *ROATable) Delete(roa *ROA) {
 	)
 }
 
+// DeleteAll deletes the ROAs of a cache.
 func (rt *ROATable) DeleteAll(network string) {
+	rt.deleteFunc(func(r *ROA) bool {
+		return r.Src == network
+	})
+}
+
+// MarkStale marks the ROAs of a cache as stale. Add clears the mark of a ROA
+// that the cache sends again, and DeleteStale deletes the ones left.
+func (rt *ROATable) MarkStale(network string) {
+	for _, tree := range rt.trees {
+		tree.Walk(nil, func(_ *net.IPNet, v any) bool {
+			for _, r := range v.(*roaBucket).entries {
+				if r.Src == network {
+					r.stale = true
+				}
+			}
+			return true
+		})
+	}
+}
+
+// DeleteStale deletes the ROAs of a cache that MarkStale marked and the cache
+// did not send again.
+func (rt *ROATable) DeleteStale(network string) {
+	rt.deleteFunc(func(r *ROA) bool {
+		return r.Src == network && r.stale
+	})
+}
+
+// deleteFunc deletes the ROAs for which del returns true, and the prefixes
+// that have no ROA left.
+func (rt *ROATable) deleteFunc(del func(*ROA) bool) {
 	for _, tree := range rt.trees {
 		deleteNetworks := make([]*net.IPNet, 0, tree.Size())
 		tree.Walk(nil, func(n *net.IPNet, v any) bool {
 			b, _ := v.(*roaBucket)
 			newEntries := make([]*ROA, 0, len(b.entries))
 			for _, r := range b.entries {
-				if r.Src != network {
+				if !del(r) {
 					newEntries = append(newEntries, r)
 				}
 			}
@@ -289,6 +318,37 @@ func (rt *ROATable) Info(family bgp.Family) (map[string]uint32, map[string]uint3
 		})
 	}
 	return records, prefixes
+}
+
+func samePrefix(r1, r2 *ROA) bool {
+	l1, _ := r1.Network.Mask.Size()
+	l2, _ := r2.Network.Mask.Size()
+	return r1.Family == r2.Family && l1 == l2 && r1.Network.IP.Equal(r2.Network.IP)
+}
+
+// SortROAs sorts each run of ROAs for the same prefix in a list returned by
+// List by MaxLen, AS and Src. The order of the prefixes is kept. List returns
+// the ROAs of one prefix next to each other, so this gives a stable order for
+// display. The fields used here are not changed after a ROA is added to the
+// table, so the caller can sort the list without holding the lock that
+// protects the table.
+func SortROAs(l []*ROA) {
+	for start := 0; start < len(l); {
+		end := start + 1
+		for end < len(l) && samePrefix(l[start], l[end]) {
+			end++
+		}
+		slices.SortFunc(l[start:end], func(r1, r2 *ROA) int {
+			if c := cmp.Compare(r1.MaxLen, r2.MaxLen); c != 0 {
+				return c
+			}
+			if c := cmp.Compare(r1.AS, r2.AS); c != 0 {
+				return c
+			}
+			return strings.Compare(r1.Src, r2.Src)
+		})
+		start = end
+	}
 }
 
 func (rt *ROATable) List(family bgp.Family) ([]*ROA, error) {

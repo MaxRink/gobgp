@@ -154,8 +154,6 @@ type Path struct {
 	remoteID uint32
 	family   bgp.Family
 	rejected bool
-	// doesn't exist in the adj
-	dropped bool
 
 	// For BGP Nexthop Tracking, this field shows if nexthop is invalidated by IGP.
 	IsNexthopInvalid bool
@@ -340,22 +338,56 @@ func updateLinkLocalNexthop(info *PeerInfo, path *Path) {
 	path.SetNexthop(globalNexthop)
 }
 
+// aigpSession reports whether AIGP is enabled on the session with the peer,
+// which is the RFC 7311 default: every session but a non-confederation eBGP
+// one. A local path has no session and keeps the attribute.
+func aigpSession(info *PeerInfo) bool {
+	return info.PeerType != oc.PEER_TYPE_EXTERNAL || info.Confederation
+}
+
 func UpdatePathAttrs(logger *slog.Logger, global *oc.Global, info *PeerInfo, original *Path) *Path {
 	if info.RouteServerClient {
 		return original
 	}
 	path := original.Clone(original.IsWithdraw)
 
+	// RFC 4456 6: a route from a client is reflected to the non-client
+	// peers as well as to the clients, and Section 8 sets ORIGINATOR_ID
+	// and CLUSTER_LIST on every reflected route.
+	src := path.GetSource()
+	fromClient := src.PeerType == oc.PEER_TYPE_INTERNAL && src.RouteReflectorClient
+	reflected := info.PeerType == oc.PEER_TYPE_INTERNAL && (info.RouteReflectorClient || fromClient)
+
 	for _, a := range path.GetPathAttrs() {
 		if _, y := bgp.PathAttrFlags[a.GetType()]; !y {
 			if a.GetFlags()&bgp.BGP_ATTR_FLAG_TRANSITIVE == 0 {
 				path.delPathAttr(a.GetType())
+			} else if u, ok := a.(*bgp.PathAttributeUnknown); ok && !path.IsLocal() && u.GetFlags()&bgp.BGP_ATTR_FLAG_PARTIAL == 0 {
+				// RFC 4271 5: "If a path with an unrecognized
+				// transitive optional attribute is accepted and
+				// passed to other BGP peers, then the unrecognized
+				// transitive optional attribute of that path MUST be
+				// passed, along with the path, to other BGP peers
+				// with the Partial bit in the Attribute Flags octet
+				// set to 1."
+				// A local path is skipped because its originator
+				// attached the attribute. The attribute is shared
+				// with the original path, so set a new one instead
+				// of changing its flags.
+				path.setPathAttr(bgp.NewPathAttributeUnknown(u.GetFlags()|bgp.BGP_ATTR_FLAG_PARTIAL, u.GetType(), u.Value))
 			}
 		} else {
 			switch a.GetType() {
 			case bgp.BGP_ATTR_TYPE_CLUSTER_LIST, bgp.BGP_ATTR_TYPE_ORIGINATOR_ID:
-				if info.PeerType != oc.PEER_TYPE_INTERNAL || !info.RouteReflectorClient {
-					// send these attributes to only rr clients
+				if !reflected {
+					path.delPathAttr(a.GetType())
+				}
+			case bgp.BGP_ATTR_TYPE_AIGP:
+				// RFC 7311 3.3: AIGP is disabled on an eBGP session that is
+				// not a confederation one, and we have no knob to enable it.
+				// It is not sent on such a session, and one received on it is
+				// an unrecognized non-transitive attribute, not passed along.
+				if !aigpSession(info) || !aigpSession(path.GetSource()) {
 					path.delPathAttr(a.GetType())
 				}
 			}
@@ -411,8 +443,7 @@ func UpdatePathAttrs(logger *slog.Logger, global *oc.Global, info *PeerInfo, ori
 
 		// RFC4456: BGP Route Reflection
 		// 8. Avoiding Routing Information Loops
-		src := path.GetSource()
-		if info.RouteReflectorClient {
+		if reflected {
 			// This attribute will carry the BGP Identifier of the originator of the route in the local AS.
 			// A BGP speaker SHOULD NOT create an ORIGINATOR_ID attribute if one already exists.
 			//
@@ -422,7 +453,7 @@ func UpdatePathAttrs(logger *slog.Logger, global *oc.Global, info *PeerInfo, ori
 			// advertiser, and the Next-hop attribute shall be set of the local
 			// address for that session.
 			var attr *bgp.PathAttributeOriginatorId
-			if path.GetFamily() == bgp.RF_RTC_UC {
+			if path.GetFamily() == bgp.RF_RTC_UC && info.RouteReflectorClient {
 				path.setNexthopsShared(info.localAddressNexthops())
 				if path.IsLocal() {
 					attr, _ = bgp.NewPathAttributeOriginatorId(global.Config.RouterId)
@@ -442,16 +473,32 @@ func UpdatePathAttrs(logger *slog.Logger, global *oc.Global, info *PeerInfo, ori
 			}
 			// When an RR reflects a route, it MUST prepend the local CLUSTER_ID to the CLUSTER_LIST.
 			// If the CLUSTER_LIST is empty, it MUST create a new one.
-			// TODO: needs to validated earlier.
 			clusterID := info.RouteReflectorClusterID
-			var pa *bgp.PathAttributeClusterList
-			if p := path.getPathAttr(bgp.BGP_ATTR_TYPE_CLUSTER_LIST); p == nil {
-				pa, _ = bgp.NewPathAttributeClusterList([]netip.Addr{clusterID})
-			} else {
-				clusterList := p.(*bgp.PathAttributeClusterList)
-				pa, _ = bgp.NewPathAttributeClusterList(append([]netip.Addr{clusterID}, clusterList.Value...))
+			if !info.RouteReflectorClient {
+				// A non-client has no cluster. The route is reflected
+				// from the cluster of the client it was learned from.
+				clusterID = src.RouteReflectorClusterID
 			}
-			path.setPathAttr(pa)
+			if !clusterID.IsValid() {
+				// The config defaults set the cluster ID of a client to
+				// the router ID. A PeerInfo built without them has none.
+				// RFC 4456 7: "Usually, a cluster of clients will have a
+				// single RR. In that case, the cluster will be identified
+				// by the BGP Identifier of the RR."
+				clusterID = global.Config.RouterId
+			}
+			list := []netip.Addr{clusterID}
+			if p := path.getPathAttr(bgp.BGP_ATTR_TYPE_CLUSTER_LIST); p != nil {
+				list = append(list, p.(*bgp.PathAttributeClusterList).Value...)
+			}
+			if pa, err := bgp.NewPathAttributeClusterList(list); err != nil {
+				logger.Warn("failed to build CLUSTER_LIST",
+					slog.String("Topic", "Peer"),
+					slog.String("Key", info.Address.String()),
+					slog.Any("Error", err))
+			} else {
+				path.setPathAttr(pa)
+			}
 		}
 	default:
 		logger.Warn("invalid peer type",
@@ -542,20 +589,21 @@ func (path *Path) SetRejected(y bool) {
 	path.rejected = y
 }
 
-func (path *Path) IsDropped() bool {
-	return path.dropped
-}
-
-func (path *Path) SetDropped(y bool) {
-	path.dropped = y
-}
-
 func (path *Path) HasNoLLGR() bool {
 	return slices.Contains(path.GetCommunities(), uint32(bgp.COMMUNITY_NO_LLGR))
 }
 
 func (path *Path) IsLLGRStale() bool {
 	return slices.Contains(path.GetCommunities(), uint32(bgp.COMMUNITY_LLGR_STALE))
+}
+
+// IsStickyMac returns true if the path carries a MAC Mobility extended
+// community with the sticky (static) flag set.
+func (path *Path) IsStickyMac() bool {
+	return slices.ContainsFunc(path.GetExtCommunities(), func(ec bgp.ExtendedCommunityInterface) bool {
+		m, ok := ec.(*bgp.MacMobilityExtended)
+		return ok && m.IsSticky
+	})
 }
 
 func (path *Path) GetSourceAs() uint32 {
@@ -789,6 +837,11 @@ func (path *Path) getPathAttr(typ bgp.BGPAttrType) bgp.PathAttributeInterface {
 
 func (path *Path) setPathAttr(a bgp.PathAttributeInterface) {
 	path.attrsHash.Store(0)
+	// An attribute set after delPathAttr must be visible again: getPathAttr
+	// and GetPathAttrs check dels before pathAttrs.
+	if slices.Contains(path.dels, a.GetType()) {
+		path.dels = slices.DeleteFunc(path.dels, func(t bgp.BGPAttrType) bool { return t == a.GetType() })
+	}
 	if len(path.pathAttrs) == 0 {
 		path.pathAttrs = []bgp.PathAttributeInterface{a}
 	} else {
@@ -958,12 +1011,11 @@ func (path *Path) PrependAsn(asn uint32, repeat uint8, confed bool) {
 		param := asPath.Value[0]
 		asList := param.GetAS()
 		if param.GetType() == segType {
-			if int(repeat)+len(asList) > 255 {
-				repeat = uint8(255 - len(asList))
-			}
-			newAsList := append(asns[:int(repeat)], asList...)
-			asPath.Value[0] = bgp.NewAs4PathParam(segType, newAsList)
-			asns = asns[int(repeat):]
+			// A segment holds at most 255 AS numbers. Put what does not
+			// fit into a new segment in front.
+			n := min(int(repeat), max(255-len(asList), 0))
+			asPath.Value[0] = bgp.NewAs4PathParam(segType, slices.Concat(asns[:n], asList))
+			asns = asns[n:]
 		}
 	}
 
@@ -1165,14 +1217,43 @@ func (path *Path) SetIP6ExtCommunities(exts []bgp.ExtendedCommunityInterface, do
 	path.setPathAttr(bgp.NewPathAttributeIP6ExtendedCommunities(exts))
 }
 
+func isRouteTarget(ec bgp.ExtendedCommunityInterface) bool {
+	t, st := ec.GetTypes()
+	return t <= bgp.EC_TYPE_TRANSITIVE_FOUR_OCTET_AS_SPECIFIC && st == bgp.EC_SUBTYPE_ROUTE_TARGET
+}
+
 func (path *Path) GetRouteTargets() []bgp.ExtendedCommunityInterface {
 	rts := make([]bgp.ExtendedCommunityInterface, 0)
 	for _, ec := range path.GetExtCommunities() {
-		if t, st := ec.GetTypes(); t <= bgp.EC_TYPE_TRANSITIVE_FOUR_OCTET_AS_SPECIFIC && st == bgp.EC_SUBTYPE_ROUTE_TARGET {
+		if isRouteTarget(ec) {
 			rts = append(rts, ec)
 		}
 	}
 	return rts
+}
+
+func (path *Path) stripRouteTargets() {
+	exts := path.GetExtCommunities()
+	if len(exts) == 0 {
+		return
+	}
+	var hasRT bool
+	for _, ec := range exts {
+		if isRouteTarget(ec) {
+			hasRT = true
+			break
+		}
+	}
+	if !hasRT {
+		return
+	}
+	kept := make([]bgp.ExtendedCommunityInterface, 0, len(exts))
+	for _, ec := range exts {
+		if !isRouteTarget(ec) {
+			kept = append(kept, ec)
+		}
+	}
+	path.SetExtCommunities(kept, true)
 }
 
 func (path *Path) GetLargeCommunities() []*bgp.LargeCommunity {
@@ -1241,13 +1322,35 @@ func (path *Path) RemoveLocalPref() {
 	}
 }
 
-// RemoveReflectionAttrs removes ORIGINATOR_ID and CLUSTER_LIST, the attributes
-// RFC 4456 uses to stop loops between route reflectors inside an AS.
-func (path *Path) RemoveReflectionAttrs() {
-	for _, typ := range [...]bgp.BGPAttrType{bgp.BGP_ATTR_TYPE_ORIGINATOR_ID, bgp.BGP_ATTR_TYPE_CLUSTER_LIST} {
-		if path.getPathAttr(typ) != nil {
-			path.delPathAttr(typ)
-		}
+// extCommunityTransitiveBit is the T bit in the high-order octet of the
+// type of an extended community. RFC 4360 Section 2 says:
+//
+//	T - Transitive bit
+//
+//	   Value 0: The community is transitive across ASes
+//
+//	   Value 1: The community is non-transitive across ASes
+//
+// RFC 5701 Section 2 uses the same bit for the IPv6 Address Specific
+// Extended Community.
+const extCommunityTransitiveBit = 0x40
+
+func isNonTransitiveExtCommunity(ec bgp.ExtendedCommunityInterface) bool {
+	t, _ := ec.GetTypes()
+	return t&extCommunityTransitiveBit != 0
+}
+
+// RemoveNonTransitiveExtCommunities removes the non-transitive communities
+// from the Extended Communities attribute and from the IPv6 Address
+// Specific Extended Community attribute. An attribute left with no
+// community is removed. A new attribute is set, so an attribute shared
+// with another path is not changed.
+func (path *Path) RemoveNonTransitiveExtCommunities() {
+	if exts := path.GetExtCommunities(); slices.ContainsFunc(exts, isNonTransitiveExtCommunity) {
+		path.SetExtCommunities(slices.DeleteFunc(slices.Clone(exts), isNonTransitiveExtCommunity), true)
+	}
+	if exts := path.GetIP6ExtCommunities(); slices.ContainsFunc(exts, isNonTransitiveExtCommunity) {
+		path.SetIP6ExtCommunities(slices.DeleteFunc(slices.Clone(exts), isNonTransitiveExtCommunity), true)
 	}
 }
 
@@ -1546,6 +1649,7 @@ func (p *Path) ToGlobal(vrf *Vrf) *Path {
 		return p
 	}
 	path := NewPath(newFamily, p.OriginInfo().source, bgp.PathNLRI{NLRI: nlri}, p.IsWithdraw, p.GetPathAttrs(), p.GetTimestamp(), false)
+	path.stripRouteTargets()
 	path.SetExtCommunities(vrf.ExportRt, false)
 	path.localID = p.localID
 	path.remoteID = p.remoteID

@@ -66,11 +66,6 @@ func (adj *AdjRib) SetRejected(path *Path, rejected bool) (*Path, []*Path) {
 // candidate for route selection, so the path the same peer had installed for
 // that NLRI has to go, exactly as BGP replaces a route when the same NLRI is
 // re-advertised.
-//
-// The withdrawal is marked dropped so that the table releases the local path
-// ID, and the replacement entry is stripped of that ID. The two go together:
-// a rejected path is never advertised, so nothing may keep holding the ID,
-// and the path gets a fresh one if it is admitted again.
 func (adj *AdjRib) Update(pathList []*Path) []*Path {
 	var withdrawals []*Path
 	for _, path := range pathList {
@@ -112,17 +107,13 @@ func (adj *AdjRib) Update(pathList []*Path) []*Path {
 			if len(d.knownPathList) == 0 {
 				t.deleteDest(shard, d)
 			}
-			path.SetDropped(true)
 		} else {
 			if idx != -1 {
 				if old.IsRejected() && !path.IsRejected() {
 					adj.accepted[rf]++
 				} else if !old.IsRejected() && path.IsRejected() {
 					adj.accepted[rf]--
-					w := old.Clone(true)
-					w.SetDropped(true)
-					withdrawals = append(withdrawals, w)
-					path.localID = 0
+					withdrawals = append(withdrawals, old.Clone(true))
 				}
 				if old.Equal(path) {
 					path.setTimestamp(old.GetTimestamp())
@@ -193,14 +184,9 @@ func (adj *AdjRib) walkActive(families []bgp.Family, fn func(*destination) bool)
 			shard := &shards[i]
 			shard.mu.Lock()
 			stop := false
-			for _, dests := range shard.mp {
-				for _, d := range dests {
-					if fn(d) {
-						stop = true
-						break
-					}
-				}
-				if stop {
+			for d := range shard.all() {
+				if fn(d) {
+					stop = true
 					break
 				}
 			}
@@ -253,9 +239,7 @@ func (adj *AdjRib) Drop(rfList []bgp.Family) []*Path {
 			if p.IsRejected() {
 				continue
 			}
-			w := p.Clone(true)
-			w.SetDropped(true)
-			l = append(l, w)
+			l = append(l, p.Clone(true))
 		}
 		return false
 	})
@@ -283,7 +267,6 @@ func (adj *AdjRib) DropStale(rfList []bgp.Family) []*Path {
 		for _, p := range d.knownPathList {
 			if p.IsStale() {
 				w := p.Clone(true)
-				w.SetDropped(true)
 				updates = append(updates, w)
 				if !p.IsRejected() {
 					pathList = append(pathList, w)
@@ -296,10 +279,16 @@ func (adj *AdjRib) DropStale(rfList []bgp.Family) []*Path {
 	return pathList
 }
 
+// StaleAll marks the paths in the Adj-RIB-In stale and returns the ones that
+// the caller must propagate. A path that is already stale is left as it is:
+// it was marked in an earlier restart and has been propagated.
 func (adj *AdjRib) StaleAll(rfList []bgp.Family) []*Path {
 	pathList := make([]*Path, 0, adj.Count(rfList))
 	adj.walkActive(rfList, func(d *destination) bool {
 		for i, p := range d.knownPathList {
+			if p.IsStale() {
+				continue
+			}
 			n := p.Clone(false)
 			n.MarkStale(true)
 			n.SetRejected(p.IsRejected())
@@ -314,8 +303,9 @@ func (adj *AdjRib) StaleAll(rfList []bgp.Family) []*Path {
 }
 
 // MarkLLGRStaleOrDrop attaches LLGR_STALE to the paths in the Adj-RIB-In and
-// removes the ones that carry NO_LLGR. It returns the paths that the caller
-// must propagate.
+// removes the ones that carry NO_LLGR. A path that already carries
+// LLGR_STALE is left as it is. It returns the paths that the caller must
+// propagate.
 //
 // As in DropStale, the list that goes to Update and the returned list are not
 // the same. A rejected path removed for NO_LLGR was never installed in the
@@ -329,11 +319,13 @@ func (adj *AdjRib) MarkLLGRStaleOrDrop(rfList []bgp.Family) []*Path {
 		for i, p := range d.knownPathList {
 			if p.HasNoLLGR() {
 				n := p.Clone(true)
-				n.SetDropped(true)
 				updates = append(updates, n)
 				if !p.IsRejected() {
 					pathList = append(pathList, n)
 				}
+			} else if p.IsLLGRStale() {
+				// Marked in an earlier restart, or received with it.
+				continue
 			} else {
 				n := p.Clone(false)
 				n.SetRejected(p.IsRejected())
@@ -365,11 +357,21 @@ func (adj *AdjRib) TableInfo(family bgp.Family) (*TableInfo, error) {
 	if _, ok := adj.table[family]; !ok {
 		return nil, fmt.Errorf("%s unsupported", family)
 	}
-	c := adj.Count([]bgp.Family{family})
-	a := adj.Accepted([]bgp.Family{family})
+	rf := []bgp.Family{family}
+	// A peer with ADD-PATH sends several paths for one destination, so
+	// the path count is not the destination count. There is no counter
+	// for destinations; walk the table instead. This is a management
+	// operation and is not on the update path.
+	d := 0
+	adj.walkActive(rf, func(dest *destination) bool {
+		if len(dest.knownPathList) != 0 {
+			d++
+		}
+		return false
+	})
 	return &TableInfo{
-		NumDestination: c,
-		NumPath:        c,
-		NumAccepted:    a,
+		NumDestination: d,
+		NumPath:        adj.Count(rf),
+		NumAccepted:    adj.Accepted(rf),
 	}, nil
 }

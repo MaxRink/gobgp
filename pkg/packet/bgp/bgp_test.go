@@ -713,6 +713,42 @@ func Test_MalformedUpdateMsg(t *testing.T) {
 	assert.Equal(ERROR_HANDLING_TREAT_AS_WITHDRAW, err.(*MessageError).ErrorHandling)
 }
 
+// RFC 6793 Section 6: a malformed AS4_PATH or AS4_AGGREGATOR is discarded
+// and the rest of the UPDATE is processed.
+func Test_MalformedAs4AttrsAreDiscarded(t *testing.T) {
+	head := []byte{
+		0x40, 0x01, 0x01, 0x00, // ORIGIN: IGP
+		0x40, 0x02, 0x06, 0x02, 0x01, 0x00, 0x00, 0xfd, 0xe9, // AS_PATH: 65001
+		0x40, 0x03, 0x04, 0x0a, 0x00, 0x00, 0x01, // NEXT_HOP: 10.0.0.1
+	}
+	for _, tc := range []struct {
+		name string
+		typ  BGPAttrType
+		attr []byte
+	}{
+		// a segment of two ASes with room for one
+		{"AS4_PATH", BGP_ATTR_TYPE_AS4_PATH, []byte{0xc0, 0x11, 0x06, 0x02, 0x02, 0x00, 0x00, 0xfd, 0xeb}},
+		// length 7 instead of 8
+		{"AS4_AGGREGATOR", BGP_ATTR_TYPE_AS4_AGGREGATOR, []byte{0xc0, 0x12, 0x07, 0x00, 0x00, 0xfd, 0xed, 0x0a, 0x00, 0x00}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			attrs := append(slices.Clone(head), tc.attr...)
+			bufin := append([]byte{0x00, 0x00, 0x00, byte(len(attrs))}, attrs...)
+			bufin = append(bufin, 0x18, 0xc0, 0xa8, 0x01) // NLRI: 192.168.1.0/24
+
+			u := &BGPUpdate{}
+			err := u.DecodeFromBytes(bufin)
+			require.Error(t, err)
+			assert.Equal(t, ERROR_HANDLING_ATTRIBUTE_DISCARD, err.(*MessageError).ErrorHandling)
+			for _, a := range u.PathAttributes {
+				assert.NotEqual(t, tc.typ, a.GetType())
+			}
+			assert.Len(t, u.PathAttributes, 3)
+			assert.Len(t, u.NLRI, 1)
+		})
+	}
+}
+
 func Test_RFC5512(t *testing.T) {
 	assert := assert.New(t)
 
@@ -796,6 +832,46 @@ func Test_EncapNLRIEndpointClampedToLength(t *testing.T) {
 	nl, err := NLRIFromSlice(RF_IPv4_ENCAP, trailing)
 	assert.NoError(err)
 	assert.Equal("10.0.0.1", nl.String())
+}
+
+func Test_TunnelEncapDecodesWholeValue(t *testing.T) {
+	assert := assert.New(t)
+
+	// A VXLAN TLV with a Tunnel Egress Endpoint sub-TLV and an empty
+	// sub-TLV of type 0x40, then a GRE TLV without sub-TLVs. Both
+	// empty items are the last ones of their enclosing value.
+	buf := []byte{
+		0xc0, 0x17, 0x16,
+		0x00, 0x08, 0x00, 0x0e,
+		0x06, 0x0a, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0xc0, 0x00, 0x02, 0x01,
+		0x40, 0x00,
+		0x00, 0x02, 0x00, 0x00,
+	}
+	p := &PathAttributeTunnelEncap{}
+	assert.NoError(p.DecodeFromBytes(buf))
+	assert.Len(p.Value, 2)
+	assert.Len(p.Value[0].Value, 2)
+	b, err := p.Serialize()
+	assert.NoError(err)
+	assert.Equal(buf, b)
+
+	// Octets after the last sub-TLV of a TLV.
+	short := []byte{
+		0xc0, 0x17, 0x11,
+		0x00, 0x08, 0x00, 0x0d,
+		0x06, 0x0a, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0xc0, 0x00, 0x02, 0x01,
+		0xff,
+	}
+	assert.Error((&PathAttributeTunnelEncap{}).DecodeFromBytes(short))
+
+	// Octets after the last TLV of the attribute.
+	short = []byte{
+		0xc0, 0x17, 0x13,
+		0x00, 0x08, 0x00, 0x0c,
+		0x06, 0x0a, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0xc0, 0x00, 0x02, 0x01,
+		0x00, 0x08, 0x00,
+	}
+	assert.Error((&PathAttributeTunnelEncap{}).DecodeFromBytes(short))
 }
 
 func Test_ASLen(t *testing.T) {
@@ -893,6 +969,42 @@ func TestMPLSLabelStackMissingBOS(t *testing.T) {
 		err := n.decodeFromBytes(data, 4)
 		require.Error(t, err)
 	})
+}
+
+func TestMPLSLabelStackIgnoresRsrv(t *testing.T) {
+	// 0x000004 and 0x800004 differ from 0x000000 and 0x800000 only in
+	// the Rsrv bits, which RFC 8277 says to ignore on reception.
+	for _, tc := range []struct {
+		field []byte
+		want  uint32
+	}{
+		{[]byte{0x00, 0x00, 0x04}, ZERO_LABEL},
+		{[]byte{0x80, 0x00, 0x04}, WITHDRAW_LABEL},
+	} {
+		s := &MPLSLabelStack{}
+		require.NoError(t, s.DecodeFromBytes(append(tc.field, 0x00, 0x06, 0x41)))
+		assert.Equal(t, []uint32{tc.want}, s.Labels)
+	}
+
+	// Serialize writes the Rsrv bits as zero, so the NLRI must decode
+	// the same way after it is serialized again.
+	data := []byte{
+		120,              // length in bits
+		0x00, 0x00, 0x04, // label 0, Rsrv 2, S 0
+		0x00, 0x06, 0x41, // label 100, S 1
+		0x00, 0x00, 0xfd, 0xe8, 0x00, 0x00, 0x00, 0x01, // RD 65000:1
+		10, // 10.0.0.0/8
+	}
+	n1 := &LabeledVPNIPAddrPrefix{}
+	require.NoError(t, n1.decodeFromBytes(data, 4))
+	assert.Equal(t, []uint32{ZERO_LABEL}, n1.Labels.Labels)
+	assert.Equal(t, "6:410000fde800:0.0.1.10/32", n1.String())
+	buf, err := n1.Serialize()
+	require.NoError(t, err)
+	n2 := &LabeledVPNIPAddrPrefix{}
+	require.NoError(t, n2.decodeFromBytes(buf, 4))
+	assert.Equal(t, n1.Labels.Labels, n2.Labels.Labels)
+	assert.Equal(t, n1.String(), n2.String())
 }
 
 func Test_FlowSpecNlri(t *testing.T) {
@@ -1088,6 +1200,9 @@ func Test_LinkBandwidthExtended(t *testing.T) {
 	m1 := NewPathAttributeExtendedCommunities(exts)
 	buf1, err := m1.Serialize()
 	require.NoError(t, err)
+	// The default is the transitive type. buf1 starts with the 3-octet
+	// attribute header.
+	assert.Equal(byte(EC_TYPE_TRANSITIVE_TWO_OCTET_AS_SPECIFIC), buf1[3])
 
 	m2 := NewPathAttributeExtendedCommunities(nil)
 	err = m2.DecodeFromBytes(buf1)
@@ -1097,6 +1212,104 @@ func Test_LinkBandwidthExtended(t *testing.T) {
 	require.NoError(t, err)
 
 	assert.Equal(m1, m2)
+}
+
+func Test_LinkBandwidthExtendedKeepsTransitivity(t *testing.T) {
+	// RFC 10005 2: the Link Bandwidth community is transitive (type 0x00)
+	// or non-transitive (type 0x40). 3.3.2: a route sent on with the same
+	// next hop keeps the community as it is.
+	for _, raw := range [][]byte{
+		{0x00, 0x04, 0xfd, 0xe9, 0x47, 0xf4, 0x24, 0x00},
+		{0x40, 0x04, 0xfd, 0xe9, 0x47, 0xf4, 0x24, 0x00},
+	} {
+		t.Run(fmt.Sprintf("%x", raw[:2]), func(t *testing.T) {
+			e, err := ParseExtended(raw)
+			require.NoError(t, err)
+
+			lb, ok := e.(*LinkBandwidthExtended)
+			require.True(t, ok, "expected *LinkBandwidthExtended, got %T", e)
+			assert.Equal(t, uint16(65001), lb.AS)
+			assert.Equal(t, float32(125000.0), lb.Bandwidth)
+			assert.Equal(t, raw[0] == 0x00, lb.IsTransitive)
+
+			serialized, err := e.Serialize()
+			require.NoError(t, err)
+			assert.Equal(t, raw, serialized)
+		})
+	}
+}
+
+func Test_ColorExtendedKeepsFlags(t *testing.T) {
+	// RFC 9012 4.3: the Flags field of a Color Extended Community MUST NOT
+	// be changed when it is propagated. RFC 9830 3 uses its two leftmost
+	// bits as the Color-Only type. 3.4.2: the value of the Color sub-TLV is
+	// a Color Extended Community.
+	for name, raw := range map[string][]byte{
+		"extended community": {
+			0xc0, 0x10, 0x08, // EXTENDED_COMMUNITIES
+			0x03, 0x0b, 0x40, 0x00, 0x00, 0x00, 0x00, 0x64, // color 100, CO 01
+		},
+		"tunnel encap color sub-tlv": {
+			0xc0, 0x17, 0x0e, // TUNNEL_ENCAP
+			0x00, 0x08, 0x00, 0x0a, // VXLAN
+			0x04, 0x08, // Color sub-TLV
+			0x03, 0x0b, 0x80, 0x00, 0x00, 0x00, 0x00, 0x64, // color 100, CO 10
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			p, err := GetPathAttribute(raw)
+			require.NoError(t, err)
+			require.NoError(t, p.DecodeFromBytes(raw))
+
+			serialized, err := p.Serialize()
+			require.NoError(t, err)
+			assert.Equal(t, raw, serialized)
+		})
+	}
+}
+
+func Test_TunnelEncapSubTLVColorNotColorExtended(t *testing.T) {
+	// RFC 9012 3.4.2: a Color sub-TLV whose Length is not 8, or whose
+	// Value does not start with 0x030b, is treated as an unrecognized
+	// sub-TLV. Section 13: it MUST remain in the attribute when the
+	// route is propagated.
+	for name, raw := range map[string][]byte{
+		"length 7": {
+			0xc0, 0x17, 0x0d, // TUNNEL_ENCAP
+			0x00, 0x08, 0x00, 0x09, // VXLAN
+			0x04, 0x07, // Color sub-TLV
+			0x03, 0x0b, 0x00, 0x00, 0x00, 0x00, 0x64,
+		},
+		"length 9": {
+			0xc0, 0x17, 0x0f, // TUNNEL_ENCAP
+			0x00, 0x08, 0x00, 0x0b, // VXLAN
+			0x04, 0x09, // Color sub-TLV
+			0x03, 0x0b, 0x00, 0x00, 0x00, 0x00, 0x00, 0x64, 0xff,
+		},
+		"not 0x030b": {
+			0xc0, 0x17, 0x0e, // TUNNEL_ENCAP
+			0x00, 0x08, 0x00, 0x0a, // VXLAN
+			0x04, 0x08, // Color sub-TLV
+			0x43, 0x0b, 0x00, 0x00, 0x00, 0x00, 0x00, 0x64,
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			p, err := GetPathAttribute(raw)
+			require.NoError(t, err)
+			require.NoError(t, p.DecodeFromBytes(raw))
+
+			tlvs := p.(*PathAttributeTunnelEncap).Value
+			require.Len(t, tlvs, 1)
+			require.Len(t, tlvs[0].Value, 1)
+			sub, ok := tlvs[0].Value[0].(*TunnelEncapSubTLVUnknown)
+			require.True(t, ok, "got %T", tlvs[0].Value[0])
+			assert.Equal(t, ENCAP_SUBTLV_TYPE_COLOR, sub.Type)
+
+			serialized, err := p.Serialize()
+			require.NoError(t, err)
+			assert.Equal(t, raw, serialized)
+		})
+	}
 }
 
 func Test_FlowSpecExtended(t *testing.T) {
@@ -1214,12 +1427,130 @@ func Test_UnknownIP6Extended_RoundTrip(t *testing.T) {
 	assert.Equal(raw, serialized, "round-trip must be byte-for-byte identical")
 }
 
+// An UPDATE with an EVPN MAC/IP route and the ARP/ND Extended Community
+// (RFC 9047), as FRR sends it for a neighbor that it learned as a router.
+func Test_UpdateWithEvpnArpNdExtended(t *testing.T) {
+	raw := []byte{
+		0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+		0x00, 0x69, 0x02, // length 105, UPDATE
+		0x00, 0x00, // withdrawn routes length
+		0x00, 0x52, // path attributes length 82
+		0x40, 0x01, 0x01, 0x00, // ORIGIN IGP
+		0x40, 0x02, 0x00, // AS_PATH empty
+		0x90, 0x0e, 0x00, 0x3c, // MP_REACH_NLRI, length 60
+		0x00, 0x19, 0x46, // AFI L2VPN, SAFI EVPN
+		0x04, 0x0a, 0x00, 0x00, 0x01, // next hop 10.0.0.1
+		0x00,       // reserved
+		0x02, 0x31, // MAC/IP Advertisement route, length 49
+		0x00, 0x00, 0xfd, 0xe8, 0x00, 0x00, 0x00, 0x64, // RD 65000:100
+		0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, // ESI
+		0x00, 0x00, 0x00, 0x00, // Ethernet Tag
+		0x30, 0x00, 0x11, 0x22, 0x33, 0x44, 0x55, // MAC
+		0x80, 0xfe, 0x80, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, // fe80::1
+		0x00, 0x27, 0x11, // label
+		0xc0, 0x10, 0x08, // EXTENDED_COMMUNITIES, length 8
+		0x06, 0x08, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, // ARP/ND, Router flag
+	}
+	m, err := ParseBGPMessage(raw)
+	require.NoError(t, err)
+
+	var ec *PathAttributeExtendedCommunities
+	for _, a := range m.Body.(*BGPUpdate).PathAttributes {
+		if e, ok := a.(*PathAttributeExtendedCommunities); ok {
+			ec = e
+		}
+	}
+	require.NotNil(t, ec)
+	require.Len(t, ec.Value, 1)
+	assert.Equal(t, &ArpNdExtended{IsRouter: true}, ec.Value[0])
+
+	out, err := m.Serialize()
+	require.NoError(t, err)
+	assert.Equal(t, raw, out)
+}
+
+func Test_ArpNdExtended(t *testing.T) {
+	for _, tt := range []struct {
+		flags byte
+		want  *ArpNdExtended
+		str   string
+	}{
+		{0x00, &ArpNdExtended{}, "arp-nd: "},
+		{0x01, &ArpNdExtended{IsRouter: true}, "arp-nd: router"},
+		{0x02, &ArpNdExtended{IsOverride: true}, "arp-nd: override"},
+		{0x04, &ArpNdExtended{IsProxy: true}, "arp-nd: proxy"},
+		{0x08, &ArpNdExtended{IsImmutable: true}, "arp-nd: immutable"},
+		{0x0f, NewArpNdExtended(true, true, true, true), "arp-nd: router,override,proxy,immutable"},
+	} {
+		raw := []byte{0x06, 0x08, tt.flags, 0x00, 0x00, 0x00, 0x00, 0x00}
+		e, err := ParseExtended(raw)
+		require.NoError(t, err)
+		assert.Equal(t, tt.want, e)
+		assert.Equal(t, tt.str, e.String())
+		b, err := e.Serialize()
+		require.NoError(t, err)
+		assert.Equal(t, raw, b)
+	}
+
+	// RFC 9047: the other bits "MUST be set to zero and ignored on receipt".
+	e, err := ParseExtended([]byte{0x06, 0x08, 0xf1, 0x00, 0x00, 0x00, 0x00, 0x00})
+	require.NoError(t, err)
+	assert.Equal(t, &ArpNdExtended{IsRouter: true}, e)
+	b, err := e.Serialize()
+	require.NoError(t, err)
+	assert.Equal(t, []byte{0x06, 0x08, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00}, b)
+}
+
+func Test_MulticastFlagsExtended(t *testing.T) {
+	// RFC 9251 Section 9.4: IGMP Proxy Support (bit 15, 0x01) and MLD Proxy
+	// Support (bit 14, 0x02) are independent flags in the low octet of the
+	// 2-octet Flags field and may both be set on dual-stack EVPN PEs.
+	for _, tt := range []struct {
+		flags byte
+		want  *MulticastFlagsExtended
+		str   string
+	}{
+		{0x01, &MulticastFlagsExtended{IsIGMPProxy: true}, "multicast-flags: igmp-proxy"},
+		{0x02, &MulticastFlagsExtended{IsMLDProxy: true}, "multicast-flags: mld-proxy"},
+		{0x03, NewMulticastFlagsExtended(true, true), "multicast-flags: igmp-proxy,mld-proxy"},
+	} {
+		raw := []byte{0x06, 0x09, 0x00, tt.flags, 0x00, 0x00, 0x00, 0x00}
+		e, err := ParseExtended(raw)
+		require.NoError(t, err)
+		assert.Equal(t, tt.want, e)
+		assert.Equal(t, tt.str, e.String())
+		b, err := e.Serialize()
+		require.NoError(t, err)
+		assert.Equal(t, raw, b)
+	}
+}
+
+func Test_EvpnExtendedFlagsIgnoreReservedBits(t *testing.T) {
+	// The flag of each of these communities is the low-order bit of the
+	// Flags octet, so the other bits must not set it or clear it.
+	for _, tt := range []struct {
+		raw  []byte
+		want ExtendedCommunityInterface
+	}{
+		{[]byte{0x06, 0x01, 0x02, 0x00, 0x00, 0x00, 0x00, 0x64}, &ESILabelExtended{Label: 100}},
+		{[]byte{0x06, 0x01, 0x03, 0x00, 0x00, 0x00, 0x00, 0x64}, &ESILabelExtended{Label: 100, IsSingleActive: true}},
+		{[]byte{0x06, 0x00, 0x02, 0x00, 0x00, 0x00, 0x00, 0x05}, &MacMobilityExtended{Sequence: 5}},
+		{[]byte{0x06, 0x00, 0x03, 0x00, 0x00, 0x00, 0x00, 0x05}, &MacMobilityExtended{Sequence: 5, IsSticky: true}},
+		{[]byte{0x06, 0x05, 0x02, 0x00, 0x00, 0x00, 0x00, 0x64}, &ETreeExtended{Label: 100}},
+		{[]byte{0x06, 0x05, 0x03, 0x00, 0x00, 0x00, 0x00, 0x64}, &ETreeExtended{Label: 100, IsLeaf: true}},
+	} {
+		e, err := ParseExtended(tt.raw)
+		require.NoError(t, err)
+		assert.Equal(t, tt.want, e, "flags 0x%02x, sub-type 0x%02x", tt.raw[2], tt.raw[1])
+	}
+}
+
 func Test_UnknownEvpnExtended_RoundTrip(t *testing.T) {
 	assert := assert.New(t)
 
 	// EVPN Extended Community with a Sub-Type this package does not parse
-	// (0x08, ARP/ND, RFC 9047), Router flag set.
-	raw := []byte{0x06, 0x08, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00}
+	// (0x06, DF Election, RFC 8584).
+	raw := []byte{0x06, 0x06, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00}
 
 	e, err := ParseExtended(raw)
 	require.NoError(t, err)
@@ -1379,6 +1710,42 @@ func Test_FlowSpecNlriL2(t *testing.T) {
 	assert.Equal(n1, n2)
 }
 
+func Test_ParseFlowSpecEtherTypeName(t *testing.T) {
+	// "arp" is a part of "rarp" and "aarp". The names are kept in a map,
+	// so parse each one many times to try more than one iteration order.
+	for typ, name := range EthernetTypeNameMap {
+		for range 200 {
+			cs, err := ParseFlowSpecComponents(RF_FS_L2_VPN, "ether-type "+name+" !="+name)
+			require.NoError(t, err)
+			require.Len(t, cs, 1)
+			c, ok := cs[0].(*FlowSpecComponent)
+			require.True(t, ok)
+			require.Len(t, c.Items, 2)
+			require.Equal(t, uint64(typ), c.Items[0].Value, name)
+			require.Equal(t, uint8(DEC_NUM_OP_EQ), c.Items[0].Op&0x7, name)
+			require.Equal(t, uint64(typ), c.Items[1].Value, name)
+			require.Equal(t, uint8(DEC_NUM_OP_NOT_EQ), c.Items[1].Op&0x7, name)
+		}
+	}
+}
+
+func Test_ParseFlowSpecVlanName(t *testing.T) {
+	// VLAN ID and CoS take only numbers. An Ethernet type name is not a
+	// valid value.
+	for _, typ := range []string{"vid", "cos", "inner-vid", "inner-cos"} {
+		_, err := ParseFlowSpecComponents(RF_FS_L2_VPN, typ+" arp")
+		require.Error(t, err, typ)
+
+		cs, err := ParseFlowSpecComponents(RF_FS_L2_VPN, typ+" ==3")
+		require.NoError(t, err, typ)
+		require.Len(t, cs, 1)
+		c, ok := cs[0].(*FlowSpecComponent)
+		require.True(t, ok)
+		require.Len(t, c.Items, 1)
+		require.Equal(t, uint64(3), c.Items[0].Value, typ)
+	}
+}
+
 func Test_NotificationErrorCode(t *testing.T) {
 	// boundary check
 	t.Log(NewNotificationErrorCode(BGP_ERROR_MESSAGE_HEADER_ERROR, BGP_ERROR_SUB_BAD_MESSAGE_TYPE).String())
@@ -1493,6 +1860,52 @@ func Test_EVPNIPPrefixRouteRejectsOversizedPrefixLength(t *testing.T) {
 	assert.Error(err)
 }
 
+func Test_EVPNIPPrefixRouteMasksPrefix(t *testing.T) {
+	rd, err := ParseRouteDistinguisher("100:100")
+	require.NoError(t, err)
+	esi := EthernetSegmentIdentifier{Type: ESI_ARBITRARY, Value: make([]byte, 9)}
+	route := func(prefixLength uint8, prefix, gw string) *EVPNNLRI {
+		return NewEVPNNLRI(EVPN_IP_PREFIX, &EVPNIPPrefixRoute{
+			RD:             rd,
+			ESI:            esi,
+			ETag:           10,
+			IPPrefixLength: prefixLength,
+			IPPrefix:       netip.MustParseAddr(prefix),
+			GWIPAddress:    netip.MustParseAddr(gw),
+			Label:          1000,
+		})
+	}
+	// Wire layout: RouteType(1) + Length(1) + RD(8) + ESI(10) + ETag(4)
+	// + IPPrefixLength(1) + IPPrefix, so the prefix starts at index 25.
+	const prefixOffset = 2 + 23
+	tests := []struct {
+		name  string
+		nlri  *EVPNNLRI
+		index int
+		value byte
+	}{
+		{"IPv4", route(24, "10.10.10.0", "10.10.10.10"), prefixOffset + 3, 0x07},
+		{"IPv6", route(64, "2001:db8::", "2001:db8::1"), prefixOffset + 15, 0x01},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			want, err := tt.nlri.Serialize()
+			require.NoError(t, err)
+			// Set a bit of the IP Prefix field that the prefix length
+			// does not cover.
+			padded := append([]byte{}, want...)
+			padded[tt.index] = tt.value
+
+			n, err := NLRIFromSlice(RF_EVPN, padded)
+			require.NoError(t, err)
+			assert.Equal(t, tt.nlri.String(), n.String())
+			got, err := n.Serialize()
+			require.NoError(t, err)
+			assert.Equal(t, want, got)
+		})
+	}
+}
+
 func Test_GetRouteDistinguisherUnknownPreservesValue(t *testing.T) {
 	assert := assert.New(t)
 	// 8-byte RD with an unrecognized type (0x0003) and a nonzero value.
@@ -1580,6 +1993,28 @@ func Test_EVPNMacIPAdvertisementRoute(t *testing.T) {
 		assert.Equal(t, uint8(128), r.IPAddressLength)
 		assert.Equal(t, ip, r.IPAddress)
 	})
+
+	t.Run("MAC that is not 48 bits", func(t *testing.T) {
+		for _, m := range []string{"x", "00:11:22:33:44:55:66:77"} {
+			_, err := NewEVPNMacIPAdvertisementRoute(rd, esi, 42, m, netip.Addr{}, nil)
+			assert.Error(t, err, m)
+		}
+	})
+
+	t.Run("MAC address length other than 48", func(t *testing.T) {
+		nl, err := NewEVPNMacIPAdvertisementRoute(rd, esi, 42, mac, netip.Addr{}, []uint32{200})
+		require.NoError(t, err)
+		buf, err := nl.RouteTypeData.Serialize()
+		require.NoError(t, err)
+		// RD (8) + ESI (10) + Ethernet Tag ID (4), then MAC Address Length.
+		off := 8 + 10 + 4
+		require.Equal(t, uint8(48), buf[off])
+		require.NoError(t, (&EVPNMacIPAdvertisementRoute{}).DecodeFromBytes(buf))
+		for _, l := range []uint8{47, 49} {
+			buf[off] = l
+			assert.Error(t, (&EVPNMacIPAdvertisementRoute{}).DecodeFromBytes(buf), "length %d", l)
+		}
+	})
 }
 
 func Test_EVPNMacIPAdvertisementRoute_MarshalJSON(t *testing.T) {
@@ -1624,6 +2059,153 @@ func Test_EVPNMacIPAdvertisementRoute_MarshalJSON(t *testing.T) {
 		require.NoError(t, json.Unmarshal(b, &m))
 		assert.Equal(t, "192.0.2.1", m["ip"])
 	})
+}
+
+// testMpAttr returns an MP_REACH_NLRI or MP_UNREACH_NLRI attribute with
+// the given value.
+func testMpAttr(typ BGPAttrType, value []byte) []byte {
+	flags := BGP_ATTR_FLAG_OPTIONAL | BGP_ATTR_FLAG_EXTENDED_LENGTH
+	return append([]byte{byte(flags), byte(typ), byte(len(value) >> 8), byte(len(value))}, value...)
+}
+
+// testEVPNReach returns an MP_REACH_NLRI attribute for EVPN with the
+// given NLRI bytes.
+func testEVPNReach(nlris ...[]byte) []byte {
+	value := []byte{0x00, 0x19, 70, 4, 10, 0, 0, 1, 0} // afi, safi, next hop, reserved
+	for _, n := range nlris {
+		value = append(value, n...)
+	}
+	return testMpAttr(BGP_ATTR_TYPE_MP_REACH_NLRI, value)
+}
+
+// testEVPNUnreach returns an MP_UNREACH_NLRI attribute for EVPN with the
+// given NLRI bytes.
+func testEVPNUnreach(nlris ...[]byte) []byte {
+	value := []byte{0x00, 0x19, 70} // afi, safi
+	for _, n := range nlris {
+		value = append(value, n...)
+	}
+	return testMpAttr(BGP_ATTR_TYPE_MP_UNREACH_NLRI, value)
+}
+
+func testEVPNType2(t *testing.T) []byte {
+	t.Helper()
+	rd, err := ParseRouteDistinguisher("100:100")
+	require.NoError(t, err)
+	n, err := NewEVPNMacIPAdvertisementRoute(rd, EthernetSegmentIdentifier{}, 0, "aa:bb:cc:dd:ee:ff", netip.Addr{}, []uint32{100})
+	require.NoError(t, err)
+	b, err := n.Serialize()
+	require.NoError(t, err)
+	return b
+}
+
+// testUpdate returns an UPDATE message with the given path attributes
+// and no withdrawn routes or NLRI.
+func testUpdate(attrs ...[]byte) []byte {
+	var a []byte
+	for _, attr := range attrs {
+		a = append(a, attr...)
+	}
+	l := BGP_HEADER_LENGTH + 4 + len(a)
+	b := bytes.Repeat([]byte{0xff}, 16)
+	b = append(b, byte(l>>8), byte(l), BGP_MSG_UPDATE)
+	b = append(b, 0, 0, byte(len(a)>>8), byte(len(a)))
+	return append(b, a...)
+}
+
+func Test_EVPNUnknownRouteTypeIsDiscarded(t *testing.T) {
+	type2 := testEVPNType2(t)
+	type6 := append([]byte{6, 10}, make([]byte, 10)...)
+	type9 := append([]byte{9, 20}, make([]byte, 20)...)
+
+	nlris := func(p []PathNLRI) [][]byte {
+		var r [][]byte
+		for _, n := range p {
+			b, err := n.NLRI.Serialize()
+			require.NoError(t, err)
+			r = append(r, b)
+		}
+		return r
+	}
+
+	t.Run("MP_REACH_NLRI", func(t *testing.T) {
+		p := &PathAttributeMpReachNLRI{}
+		require.NoError(t, p.DecodeFromBytes(testEVPNReach(type6, type2, type9)))
+		assert.Equal(t, [][]byte{type2}, nlris(p.Value))
+	})
+
+	t.Run("MP_UNREACH_NLRI", func(t *testing.T) {
+		p := &PathAttributeMpUnreachNLRI{}
+		require.NoError(t, p.DecodeFromBytes(testEVPNUnreach(type6, type2, type9)))
+		assert.Equal(t, [][]byte{type2}, nlris(p.Value))
+	})
+
+	t.Run("ADD-PATH", func(t *testing.T) {
+		opt := &MarshallingOption{AddPath: map[Family]BGPAddPathMode{RF_EVPN: BGP_ADD_PATH_RECEIVE}}
+		id1 := []byte{0, 0, 0, 1}
+		id2 := []byte{0, 0, 0, 2}
+		attr := testEVPNReach(append(id1, type6...), append(id2, type2...))
+		p := &PathAttributeMpReachNLRI{}
+		require.NoError(t, p.DecodeFromBytes(attr, opt))
+		require.Len(t, p.Value, 1)
+		assert.Equal(t, uint32(2), p.Value[0].ID)
+		assert.Equal(t, [][]byte{type2}, nlris(p.Value))
+	})
+
+	t.Run("only unknown route types", func(t *testing.T) {
+		m, err := ParseBGPMessage(testUpdate(testEVPNUnreach(type6)))
+		require.NoError(t, err)
+		update := m.Body.(*BGPUpdate)
+		unreach := update.PathAttributes[0].(*PathAttributeMpUnreachNLRI)
+		assert.Empty(t, unreach.Value)
+		ok, _ := update.IsEndOfRib()
+		assert.False(t, ok)
+
+		m, err = ParseBGPMessage(testUpdate(testEVPNReach(type6)))
+		require.NoError(t, err)
+		reach := m.Body.(*BGPUpdate).PathAttributes[0].(*PathAttributeMpReachNLRI)
+		assert.Empty(t, reach.Value)
+	})
+
+	t.Run("length exceeds the attribute", func(t *testing.T) {
+		short := append([]byte{6, 10}, make([]byte, 5)...)
+		p := &PathAttributeMpReachNLRI{}
+		assert.Error(t, p.DecodeFromBytes(testEVPNReach(type2, short)))
+	})
+
+	t.Run("NLRIFromSlice", func(t *testing.T) {
+		_, err := NLRIFromSlice(RF_EVPN, type6)
+		assert.Error(t, err)
+	})
+}
+
+func Test_EVPNNLRIRejectsTrailingBytes(t *testing.T) {
+	rd, err := ParseRouteDistinguisher("100:100")
+	require.NoError(t, err)
+	ip := netip.MustParseAddr("10.0.0.1")
+	ad := NewEVPNEthernetAutoDiscoveryRoute(rd, EthernetSegmentIdentifier{}, 1, 100)
+	macip, err := NewEVPNMacIPAdvertisementRoute(rd, EthernetSegmentIdentifier{}, 1, "aa:bb:cc:dd:ee:ff", ip, []uint32{100})
+	require.NoError(t, err)
+	mcast, err := NewEVPNMulticastEthernetTagRoute(rd, 1, ip)
+	require.NoError(t, err)
+	es, err := NewEVPNEthernetSegmentRoute(rd, EthernetSegmentIdentifier{}, ip)
+	require.NoError(t, err)
+
+	for _, n := range []*EVPNNLRI{ad, macip, mcast, es} {
+		b, err := n.Serialize()
+		require.NoError(t, err)
+		_, err = NLRIFromSlice(RF_EVPN, b)
+		require.NoError(t, err)
+
+		// Four octets past the route, covered by the Length octet.
+		b = append(b, 0, 0, 0, 0)
+		b[1] += 4
+		_, err = NLRIFromSlice(RF_EVPN, b)
+		assert.Error(t, err, "route type %d", b[0])
+
+		p := &PathAttributeMpReachNLRI{}
+		assert.Error(t, p.DecodeFromBytes(testEVPNReach(b, testEVPNType2(t))), "route type %d", b[0])
+	}
 }
 
 func mustParseMAC(t *testing.T, s string) net.HardwareAddr {
@@ -1844,6 +2426,118 @@ func Test_CompareFlowSpecNLRI(t *testing.T) {
 	r, err = CompareFlowSpecNLRI(n3, n4)
 	assert.NoError(err)
 	assert.True(r < 0)
+}
+
+func Test_CompareFlowSpecNLRI_IPv6(t *testing.T) {
+	mkRule := func(t *testing.T, rule string) *FlowSpecNLRI {
+		t.Helper()
+		cmps, err := ParseFlowSpecComponents(RF_FS_IPv6_UC, rule)
+		assert.NoError(t, err)
+		nlri, err := NewFlowSpecUnicast(RF_FS_IPv6_UC, cmps)
+		assert.NoError(t, err)
+		return nlri
+	}
+
+	tests := []struct {
+		name string
+		n1   string
+		n2   string
+		want int
+	}{
+		{
+			name: "min_lt_64_equal_len",
+			n1:   "destination 2001:db8::/32",
+			n2:   "destination 2002:db8::/32",
+			want: 1,
+		},
+		{
+			name: "min_lt_64_diff_len_lower_wins",
+			n1:   "destination 2001:db8::/32",
+			n2:   "destination 2000::/16",
+			want: -1,
+		},
+		{
+			name: "min_lt_64_same_common_more_specific_wins",
+			n1:   "destination 2001:db8::/32",
+			n2:   "destination 2001:db8::/48",
+			want: -1,
+		},
+		{
+			name: "min_zero_default_prefix",
+			n1:   "destination ::/0",
+			n2:   "destination 2001:db8::/32",
+			want: -1,
+		},
+		{
+			name: "min_eq_64_same_upper_more_specific_wins",
+			n1:   "destination 2001:db8:0:1::1/128",
+			n2:   "destination 2001:db8:0:1::/64",
+			want: 1,
+		},
+		{
+			name: "min_eq_64_diff_upper",
+			n1:   "destination 2001:db8:0:1::/64",
+			n2:   "destination 2001:db8:0:2::/64",
+			want: 1,
+		},
+		{
+			name: "min_gt_64_diff_in_upper_64",
+			n1:   "destination 2001:db8:1::/96",
+			n2:   "destination 2001:db8:2::/96",
+			want: 1,
+		},
+		{
+			name: "min_gt_64_diff_in_lower_64",
+			n1:   "destination 2001:db8:0:1:0:1::/96",
+			n2:   "destination 2001:db8:0:1:0:2::/96",
+			want: 1,
+		},
+		{
+			name: "min_gt_64_same_common_more_specific_wins",
+			n1:   "destination 2001:db8:0:1:0:1::/96",
+			n2:   "destination 2001:db8:0:1:0:1::1/128",
+			want: -1,
+		},
+		{
+			name: "min_eq_128_equal",
+			n1:   "destination 2001:db8:0:1::1/128",
+			n2:   "destination 2001:db8:0:1::1/128",
+			want: 0,
+		},
+		{
+			name: "min_eq_128_diff",
+			n1:   "destination 2001:db8:0:1::1/128",
+			n2:   "destination 2001:db8:0:1::2/128",
+			want: 1,
+		},
+		{
+			name: "source_prefix_min_lt_64",
+			n1:   "source 2001:db8::/32",
+			n2:   "source 2002:db8::/32",
+			want: 1,
+		},
+		{
+			name: "source_prefix_min_gt_64",
+			n1:   "source 2001:db8:0:1:0:1::/96",
+			n2:   "source 2001:db8:0:1:0:2::/96",
+			want: 1,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			n1 := mkRule(t, tt.n1)
+			n2 := mkRule(t, tt.n2)
+
+			got, err := CompareFlowSpecNLRI(n1, n2)
+			assert.NoError(t, err)
+			assert.Equal(t, tt.want, got)
+
+			rev, err := CompareFlowSpecNLRI(n2, n1)
+			assert.NoError(t, err)
+			assert.Equal(t, -tt.want, rev)
+		})
+	}
 }
 
 func Test_ParseFlowSpecComponents_DoesNotPanicOnInvalidInput(t *testing.T) {
@@ -2145,6 +2839,64 @@ func Test_MpUnreachNLRIWithIPv6(t *testing.T) {
 	assert.Equal(value, p.Value)
 }
 
+func Test_IsEndOfRibMpUnreach(t *testing.T) {
+	eor := NewEndOfRib(RF_EVPN).Body.(*BGPUpdate)
+	ok, family := eor.IsEndOfRib()
+	assert.True(t, ok)
+	assert.Equal(t, RF_EVPN, family)
+
+	literal := NewBGPUpdateMessage(nil, []PathAttributeInterface{
+		&PathAttributeMpUnreachNLRI{
+			PathAttribute: PathAttribute{Type: BGP_ATTR_TYPE_MP_UNREACH_NLRI},
+			AFI:           AFI_L2VPN,
+			SAFI:          SAFI_EVPN,
+		},
+	}, nil).Body.(*BGPUpdate)
+	ok, family = literal.IsEndOfRib()
+	assert.True(t, ok)
+	assert.Equal(t, RF_EVPN, family)
+
+	// The attribute carried withdrawn routes that the decoder dropped.
+	dropped := NewBGPUpdateMessage(nil, []PathAttributeInterface{
+		&PathAttributeMpUnreachNLRI{
+			PathAttribute: PathAttribute{Type: BGP_ATTR_TYPE_MP_UNREACH_NLRI, Length: 3 + 12},
+			AFI:           AFI_L2VPN,
+			SAFI:          SAFI_EVPN,
+		},
+	}, nil).Body.(*BGPUpdate)
+	ok, _ = dropped.IsEndOfRib()
+	assert.False(t, ok)
+}
+
+func TestIsEndOfRibRejectsDiscardedAttributes(t *testing.T) {
+	for _, family := range []Family{RF_IPv4_UC, RF_EVPN} {
+		t.Run(family.String(), func(t *testing.T) {
+			msg := NewEndOfRib(family)
+			update := msg.Body.(*BGPUpdate)
+			attr, err := NewPathAttributeAs4Aggregator(0, netip.MustParseAddr("192.0.2.1"))
+			require.NoError(t, err)
+			update.PathAttributes = append([]PathAttributeInterface{attr}, update.PathAttributes...)
+			wire, err := msg.Serialize()
+			require.NoError(t, err)
+			parsed, err := ParseBGPMessage(wire)
+			require.NoError(t, err)
+			update = parsed.Body.(*BGPUpdate)
+			// AS4_AGGREGATOR with AS 0 is handled as attribute-discard,
+			// so validation removes it. The decoded UPDATE then has the
+			// same attributes as an EOR.
+			rfs := map[Family]BGPAddPathMode{family: BGP_ADD_PATH_NONE}
+			_, err = ValidateUpdateMsg(update, rfs, true, false, false)
+			require.Error(t, err)
+			require.Equal(t, ERROR_HANDLING_ATTRIBUTE_DISCARD, err.(*MessageError).ErrorHandling)
+			require.False(t, slices.ContainsFunc(update.PathAttributes, func(a PathAttributeInterface) bool {
+				return a.GetType() == BGP_ATTR_TYPE_AS4_AGGREGATOR
+			}))
+			ok, _ := update.IsEndOfRib()
+			require.False(t, ok, "the original UPDATE carried another attribute")
+		})
+	}
+}
+
 func Test_MpReachNLRIWithIPv6PrefixWithLinkLocalNexthop(t *testing.T) {
 	assert := assert.New(t)
 	bufin := []byte{
@@ -2359,6 +3111,109 @@ func Test_ParseRouteDistinguisher(t *testing.T) {
 
 	assert.Equal(uint32(100<<16|1000), rdType2.Admin)
 	assert.Equal(uint16(10000), rdType2.Assigned)
+}
+
+func TestParseRouteDistinguisherRange(t *testing.T) {
+	ip := netip.MustParseAddr("10.0.0.1")
+	ipRD := func(n uint16) RouteDistinguisherInterface {
+		rd, _ := NewRouteDistinguisherIPAddressAS(ip, n)
+		return rd
+	}
+	valid := []struct {
+		in   string
+		want RouteDistinguisherInterface
+	}{
+		{"0:0", NewRouteDistinguisherTwoOctetAS(0, 0)},
+		{"65535:4294967295", NewRouteDistinguisherTwoOctetAS(65535, math.MaxUint32)},
+		{"10.0.0.1:65535", ipRD(65535)},
+		{"65536:65535", NewRouteDistinguisherFourOctetAS(65536, 65535)},
+		{"4210000017:9", NewRouteDistinguisherFourOctetAS(4210000017, 9)},
+		{"4294967295:1", NewRouteDistinguisherFourOctetAS(math.MaxUint32, 1)},
+		{"1.2:3", NewRouteDistinguisherFourOctetAS(1<<16|2, 3)},
+		{"0.1:65535", NewRouteDistinguisherFourOctetAS(1, 65535)},
+		{"65535.65535:1", NewRouteDistinguisherFourOctetAS(math.MaxUint32, 1)},
+	}
+	for _, c := range valid {
+		rd, err := ParseRouteDistinguisher(c.in)
+		require.NoError(t, err, c.in)
+		assert.Equal(t, c.want, rd, c.in)
+	}
+	for _, in := range []string{
+		"10.0.0.1:70000",   // IPv4 admin, value > 65535
+		"65000:4294967296", // 2-octet AS, value > 2^32-1
+		"65536:65536",      // 4-octet AS, value > 65535
+		"4210000017:70000", // 4-octet AS, value > 65535
+		"1.2:65536",        // asdot, value > 65535
+		"65536.1:1",        // asdot high half > 65535
+		"1.65536:1",        // asdot low half > 65535
+		"4294967296:1",     // AS > 2^32-1
+		"300.0.0.1:1",      // invalid IPv4 address
+		"2001:db8::1:1",    // IPv6 admin has no RD type
+	} {
+		rd, err := ParseRouteDistinguisher(in)
+		assert.Error(t, err, "%s parsed as %v", in, rd)
+	}
+}
+
+func TestParseExtendedCommunityRange(t *testing.T) {
+	ip4 := netip.MustParseAddr("10.0.0.1")
+	ip6 := netip.MustParseAddr("2001:db8::1")
+	ip4EC := func(sub ExtendedCommunityAttrSubType, n uint16) ExtendedCommunityInterface {
+		ec, _ := NewIPv4AddressSpecificExtended(sub, ip4, n, true)
+		return ec
+	}
+	ip6EC := func(n uint16) ExtendedCommunityInterface {
+		ec, _ := NewIPv6AddressSpecificExtended(EC_SUBTYPE_ROUTE_TARGET, ip6, n, true)
+		return ec
+	}
+	rt, ro, src, bw := EC_SUBTYPE_ROUTE_TARGET, EC_SUBTYPE_ROUTE_ORIGIN, EC_SUBTYPE_SOURCE_AS, EC_SUBTYPE_LINK_BANDWIDTH
+	valid := []struct {
+		sub  ExtendedCommunityAttrSubType
+		in   string
+		want ExtendedCommunityInterface
+	}{
+		{rt, "65000:4294967295", NewTwoOctetAsSpecificExtended(rt, 65000, math.MaxUint32, true)},
+		{rt, "10.0.0.1:65535", ip4EC(rt, 65535)},
+		{rt, "2001:db8::1:65535", ip6EC(65535)},
+		{rt, "65536:65535", NewFourOctetAsSpecificExtended(rt, 65536, 65535, true)},
+		{rt, "4210000017:9", NewFourOctetAsSpecificExtended(rt, 4210000017, 9, true)},
+		{rt, "1.2:3", NewFourOctetAsSpecificExtended(rt, 1<<16|2, 3, true)},
+		{ro, "65000:4294967295", NewTwoOctetAsSpecificExtended(ro, 65000, math.MaxUint32, true)},
+		{ro, "1.2:3", NewFourOctetAsSpecificExtended(ro, 1<<16|2, 3, true)},
+		{ro, "10.0.0.1:3", ip4EC(ro, 3)},
+		{src, "65000:0", NewTwoOctetAsSpecificExtended(src, 65000, 0, true)},
+		{src, "4210000017:0", NewFourOctetAsSpecificExtended(src, 4210000017, 0, true)},
+		{bw, "65000:4294967295", &LinkBandwidthExtended{AS: 65000, Bandwidth: math.MaxUint32, IsTransitive: true}},
+	}
+	for _, c := range valid {
+		ec, err := ParseExtendedCommunity(c.sub, c.in)
+		require.NoError(t, err, c.in)
+		assert.Equal(t, c.want, ec, c.in)
+	}
+	invalid := []struct {
+		sub ExtendedCommunityAttrSubType
+		in  string
+	}{
+		{rt, "4210000017:70000"},  // 4-octet AS, value > 65535
+		{rt, "65536:65536"},       // 4-octet AS, value > 65535
+		{rt, "1.2:65536"},         // asdot, value > 65535
+		{rt, "65536.1:1"},         // asdot high half > 65535
+		{rt, "65000:4294967296"},  // 2-octet AS, value > 2^32-1
+		{rt, "10.0.0.1:70000"},    // IPv4 admin, value > 65535
+		{rt, "2001:db8::1:70000"}, // IPv6 admin, value > 65535
+		{rt, "4294967296:1"},      // AS > 2^32-1
+		{rt, "300.0.0.1:1"},       // invalid IPv4 address
+		{ro, "4210000017:70000"},  // route origin shares the parser
+		{ro, "10.0.0.1:70000"},
+		{src, "4294967296:0"},
+		{bw, "70000:1"}, // link bandwidth AS is 2 octets
+		{bw, "1.2:1"},
+		{bw, "65000:4294967296"},
+	}
+	for _, c := range invalid {
+		ec, err := ParseExtendedCommunity(c.sub, c.in)
+		assert.Error(t, err, "%s parsed as %v", c.in, ec)
+	}
 }
 
 func TestParseVPNPrefix(t *testing.T) {
@@ -4009,6 +4864,127 @@ func Test_LsTLVTEDefaultMetric(t *testing.T) {
 	}
 }
 
+func Test_LsTLVExtendedAdminGroup(t *testing.T) {
+	assert := assert.New(t)
+
+	tests := []struct {
+		in        []byte
+		want      string
+		serialize bool
+		err       bool
+	}{
+		// As an EOS 4.33.10M BGP-LS producer sends groups 5 and 100.
+		{
+			[]byte{
+				0x04, 0x95, 0x00, 0x10,
+				0x00, 0x00, 0x00, 0x20, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x10,
+			},
+			`{"type":1173,"extended_admin_group":["00000020","00000000","00000000","00000010"]}`, true, false,
+		},
+		{[]byte{0x04, 0x95, 0x00, 0x04, 0x80, 0x00, 0x00, 0x01}, `{"type":1173,"extended_admin_group":["80000001"]}`, true, false},
+		{[]byte{0x04, 0x95, 0x00, 0x04, 0x80, 0x00, 0x00, 0x01, 0xFF}, `{"type":1173,"extended_admin_group":["80000001"]}`, false, false},
+		{[]byte{0x04, 0x95, 0x00, 0x06, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00}, "", false, true}, // not a multiple of 4
+		{[]byte{0x04, 0x95, 0x00, 0x00}, "", false, true},                                     // empty
+		{[]byte{0xfe, 0xfe, 0x00, 0x00}, "", false, true},
+	}
+
+	for _, test := range tests {
+		tlv := LsTLVExtendedAdminGroup{}
+		if test.err {
+			assert.Error(tlv.DecodeFromBytes(test.in))
+			continue
+		} else {
+			assert.NoError(tlv.DecodeFromBytes(test.in))
+		}
+
+		got, err := tlv.MarshalJSON()
+		assert.NoError(err)
+		assert.Equal(got, []byte(test.want))
+
+		if test.serialize {
+			got, err := tlv.Serialize()
+			assert.NoError(err)
+			assert.Equal(test.in, got)
+		}
+	}
+}
+
+func Test_PathAttributeLs_ExtendedAdminGroup(t *testing.T) {
+	assert := assert.New(t)
+
+	// The Administrative Group and Extended Administrative Group TLVs of
+	// a link NLRI as an EOS 4.33.10M producer sends them for an interface
+	// with "traffic-engineering administrative-group 5,100".
+	in := []byte{
+		0x80, 0x29, 0x1c, // Optional attribute, BGP_ATTR_TYPE_LS, length 28
+		0x04, 0x40, 0x00, 0x04, 0x00, 0x00, 0x00, 0x20, // Administrative Group, bit 5
+		0x04, 0x95, 0x00, 0x10,
+		0x00, 0x00, 0x00, 0x20, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x10,
+	}
+
+	attr := PathAttributeLs{}
+	assert.NoError(attr.DecodeFromBytes(in))
+
+	ls := attr.Extract()
+	if assert.NotNil(ls.Link.AdminGroup) {
+		assert.Equal(uint32(0x20), *ls.Link.AdminGroup)
+	}
+	assert.Equal([]uint32{0x20, 0, 0, 0x10}, ls.Link.ExtendedAdminGroup)
+
+	found := false
+	for _, tlv := range NewLsAttributeTLVs(ls) {
+		if e, ok := tlv.(*LsTLVExtendedAdminGroup); ok {
+			found = true
+			b, err := e.Serialize()
+			assert.NoError(err)
+			assert.Equal(in[11:], b)
+		}
+	}
+	assert.True(found)
+
+	// Administrative Group alone: no extended one.
+	none := PathAttributeLs{}
+	assert.NoError(none.DecodeFromBytes([]byte{0x80, 0x29, 0x08, 0x04, 0x40, 0x00, 0x04, 0x00, 0x00, 0x00, 0x20}))
+	assert.Nil(none.Extract().Link.ExtendedAdminGroup)
+}
+
+func Test_LsTLVPrefixMetric(t *testing.T) {
+	assert := assert.New(t)
+
+	tests := []struct {
+		in        []byte
+		want      string
+		serialize bool
+		err       bool
+	}{
+		{[]byte{0x04, 0x83, 0x00, 0x04, 0x00, 0x00, 0x00, 0x0a}, `{"type":1155,"prefix_metric":10}`, true, false},
+		{[]byte{0x04, 0x83, 0x00, 0x04, 0x00, 0x00, 0x00, 0x00}, `{"type":1155,"prefix_metric":0}`, true, false},
+		{[]byte{0x04, 0x83, 0x00, 0x04, 0x00, 0xff, 0xff, 0xff, 0xAA}, `{"type":1155,"prefix_metric":16777215}`, false, false},
+		{[]byte{0x04, 0x83, 0x00, 0x03, 0x00, 0x00, 0x0a}, "", false, true},
+		{[]byte{0xfe, 0xfe, 0x00, 0x00}, "", false, true},
+	}
+
+	for _, test := range tests {
+		tlv := LsTLVPrefixMetric{}
+		if test.err {
+			assert.Error(tlv.DecodeFromBytes(test.in))
+			continue
+		} else {
+			assert.NoError(tlv.DecodeFromBytes(test.in))
+		}
+
+		got, err := tlv.MarshalJSON()
+		assert.NoError(err)
+		assert.Equal(got, []byte(test.want))
+
+		if test.serialize {
+			got, err := tlv.Serialize()
+			assert.NoError(err)
+			assert.Equal(test.in, got)
+		}
+	}
+}
+
 func Test_LsTLVUnidirectionalLinkDelay(t *testing.T) {
 	assert := assert.New(t)
 
@@ -4369,6 +5345,97 @@ func Test_LsTLVSrCapabilitiesFlagBits(t *testing.T) {
 	caps := (&LsTLVSrCapabilities{Flags: 0xC0}).Extract()
 	assert.True(caps.IPv4Supported)
 	assert.True(caps.IPv6Supported)
+}
+
+func Test_LsTLVSrv6Capabilities(t *testing.T) {
+	tests := []struct {
+		name  string
+		in    []byte
+		flags uint16
+		str   string
+		json  string
+		err   bool
+	}{
+		{
+			name:  "O-flag set",
+			in:    []byte{0x04, 0x0e, 0x00, 0x04, 0x40, 0x00, 0x00, 0x00},
+			flags: 0x4000,
+			str:   "{SRv6 Capabilities: Flags:0x4000 O:true}",
+			json:  `{"type":1038,"flags":16384}`,
+		},
+		{
+			name:  "no flags",
+			in:    []byte{0x04, 0x0e, 0x00, 0x04, 0x00, 0x00, 0x00, 0x00},
+			flags: 0,
+			str:   "{SRv6 Capabilities: Flags:0x0000 O:false}",
+			json:  `{"type":1038,"flags":0}`,
+		},
+		{
+			name:  "unassigned flags kept",
+			in:    []byte{0x04, 0x0e, 0x00, 0x04, 0x80, 0x01, 0x00, 0x00},
+			flags: 0x8001,
+			str:   "{SRv6 Capabilities: Flags:0x8001 O:false}",
+			json:  `{"type":1038,"flags":32769}`,
+		},
+		{name: "short", in: []byte{0x04, 0x0e, 0x00, 0x02, 0x40, 0x00}, err: true},
+		{name: "long", in: []byte{0x04, 0x0e, 0x00, 0x06, 0x40, 0x00, 0x00, 0x00, 0x00, 0x00}, err: true},
+		{name: "truncated", in: []byte{0x04, 0x0e, 0x00, 0x04, 0x40, 0x00}, err: true},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			tlv := LsTLVSrv6Capabilities{}
+			if test.err {
+				assert.Error(t, tlv.DecodeFromBytes(test.in))
+				return
+			}
+			require.NoError(t, tlv.DecodeFromBytes(test.in))
+			assert.Equal(t, test.flags, tlv.Flags)
+			assert.Equal(t, test.str, tlv.String())
+			got, err := json.Marshal(&tlv)
+			require.NoError(t, err)
+			assert.Equal(t, test.json, string(got))
+			ser, err := tlv.Serialize()
+			require.NoError(t, err)
+			assert.Equal(t, test.in, ser)
+		})
+	}
+}
+
+func Test_LsTLVSrv6CapabilitiesReservedIgnored(t *testing.T) {
+	tlv := LsTLVSrv6Capabilities{}
+	require.NoError(t, tlv.DecodeFromBytes([]byte{0x04, 0x0e, 0x00, 0x04, 0x40, 0x00, 0xff, 0xff}))
+	assert.Equal(t, uint16(0x4000), tlv.Flags)
+	ser, err := tlv.Serialize()
+	require.NoError(t, err)
+	assert.Equal(t, []byte{0x04, 0x0e, 0x00, 0x04, 0x40, 0x00, 0x00, 0x00}, ser)
+}
+
+func Test_PathAttributeLs_Srv6Capabilities(t *testing.T) {
+	in := []byte{
+		0x80, 0x1d, 0x0d, // Optional attribute, BGP_ATTR_TYPE_LS (29), length 13
+		0x04, 0x0b, 0x00, 0x01, 0x00, // SR Algorithm TLV 1035: algorithm 0
+		0x04, 0x0e, 0x00, 0x04, 0x40, 0x00, 0x00, 0x00, // SRv6 Capabilities, O-flag
+	}
+	attr := PathAttributeLs{}
+	require.NoError(t, attr.DecodeFromBytes(in))
+	ls := attr.Extract()
+	require.NotNil(t, ls.Node.Srv6Capabilities)
+	assert.Equal(t, uint16(0x4000), ls.Node.Srv6Capabilities.Flags)
+	wire, err := attr.Serialize()
+	require.NoError(t, err)
+	assert.Equal(t, in, wire)
+
+	built := PathAttributeLs{
+		PathAttribute: PathAttribute{Flags: attr.Flags, Type: BGP_ATTR_TYPE_LS},
+		TLVs:          NewLsAttributeTLVs(ls),
+	}
+	wire, err = built.Serialize()
+	require.NoError(t, err)
+	assert.Equal(t, in, wire)
+
+	none := PathAttributeLs{}
+	require.NoError(t, none.DecodeFromBytes([]byte{0x80, 0x1d, 0x05, 0x04, 0x0b, 0x00, 0x01, 0x00}))
+	assert.Nil(t, none.Extract().Node.Srv6Capabilities)
 }
 
 func Test_LsTLVLocalBlock(t *testing.T) {
@@ -5846,6 +6913,117 @@ func Test_LsTLVFADPrefixMetric(t *testing.T) {
 	assert.Equal(in, out)
 }
 
+func Test_LsTLVSrv6Locator(t *testing.T) {
+	unknownA := &lsTLVUnknown{LsTLV: LsTLV{Type: 0xfffe, Length: 2}, Value: []byte{0xaa, 0xbb}}
+	unknownB := &lsTLVUnknown{LsTLV: LsTLV{Type: 0xfffd, Length: 1}, Value: []byte{0x01}}
+	tests := []struct {
+		name    string
+		in      []byte
+		want    LsSrv6Locator
+		subTLVs []LsTLVInterface
+		str     string
+		json    string
+	}{
+		{
+			name: "no sub-TLVs",
+			in: []byte{
+				0x04, 0x8a, 0x00, 0x08, // TLV 1162, length 8
+				0x80, 0x00, 0x00, 0x00, // flags 0x80 (IS-IS D-flag), algorithm 0, reserved
+				0x00, 0x00, 0x00, 0x0a, // metric 10
+			},
+			want: LsSrv6Locator{Flags: 0x80, Algorithm: 0, Metric: 10},
+			str:  "{SRv6 Locator: Flags:0x80 Algorithm:0 Metric:10}",
+			json: `{"type":1162,"flags":128,"algorithm":0,"metric":10}`,
+		},
+		{
+			name: "two unknown sub-TLVs",
+			in: []byte{
+				0x04, 0x8a, 0x00, 0x13, // TLV 1162, length 19
+				0x00, 0x80, 0x00, 0x00, // flags 0, algorithm 128, reserved
+				0xff, 0xff, 0xff, 0xff, // metric 4294967295
+				0xff, 0xfe, 0x00, 0x02, 0xaa, 0xbb, // unknown sub-TLV 65534
+				0xff, 0xfd, 0x00, 0x01, 0x01, // unknown sub-TLV 65533
+			},
+			want:    LsSrv6Locator{Flags: 0, Algorithm: 128, Metric: 0xffffffff},
+			subTLVs: []LsTLVInterface{unknownA, unknownB},
+			str:     "{SRv6 Locator: Flags:0x00 Algorithm:128 Metric:4294967295}",
+			json:    `{"type":1162,"flags":0,"algorithm":128,"metric":4294967295,"sub_tlvs":[{"type":65534,"value":"qrs="},{"type":65533,"value":"AQ=="}]}`,
+		},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			tlv := LsTLVSrv6Locator{}
+			require.NoError(t, tlv.DecodeFromBytes(test.in))
+			assert.Equal(t, test.want, *tlv.Extract())
+			assert.Equal(t, len(test.subTLVs), len(tlv.SubTLVs))
+			for i, sub := range test.subTLVs {
+				assert.Equal(t, sub, tlv.SubTLVs[i])
+			}
+			assert.Equal(t, test.str, tlv.String())
+			got, err := json.Marshal(&tlv)
+			require.NoError(t, err)
+			assert.Equal(t, test.json, string(got))
+			assert.Equal(t, len(test.in), tlv.Len())
+			ser, err := tlv.Serialize()
+			require.NoError(t, err)
+			assert.Equal(t, test.in, ser)
+		})
+	}
+}
+
+func Test_LsTLVSrv6LocatorReservedIgnored(t *testing.T) {
+	tlv := LsTLVSrv6Locator{}
+	require.NoError(t, tlv.DecodeFromBytes([]byte{0x04, 0x8a, 0x00, 0x08, 0x80, 0x00, 0xff, 0xff, 0x00, 0x00, 0x00, 0x0a}))
+	ser, err := tlv.Serialize()
+	require.NoError(t, err)
+	assert.Equal(t, []byte{0x04, 0x8a, 0x00, 0x08, 0x80, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x0a}, ser)
+}
+
+func Test_LsTLVSrv6LocatorMalformed(t *testing.T) {
+	for _, test := range []struct {
+		name string
+		in   []byte
+	}{
+		{name: "short value", in: []byte{0x04, 0x8a, 0x00, 0x07, 0x80, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00}},
+		{name: "truncated TLV", in: []byte{0x04, 0x8a, 0x00, 0x08, 0x80, 0x00, 0x00, 0x00}},
+		{name: "truncated sub-TLV header", in: []byte{0x04, 0x8a, 0x00, 0x0b, 0x80, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x0a, 0xff, 0xfe, 0x00}},
+		{name: "sub-TLV length overflow", in: []byte{0x04, 0x8a, 0x00, 0x0c, 0x80, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x0a, 0xff, 0xfe, 0x00, 0x01}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			tlv := LsTLVSrv6Locator{}
+			assert.Error(t, tlv.DecodeFromBytes(test.in))
+		})
+	}
+}
+
+func Test_PathAttributeLs_Srv6Locator(t *testing.T) {
+	in := []byte{
+		0x80, 0x1d, 0x14, // Optional attribute, BGP_ATTR_TYPE_LS (29), length 20
+		0x04, 0x83, 0x00, 0x04, 0x00, 0x00, 0x00, 0x14, // Prefix Metric 20
+		0x04, 0x8a, 0x00, 0x08, 0x80, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x0a, // SRv6 Locator, flags 0x80, metric 10
+	}
+	attr := PathAttributeLs{}
+	require.NoError(t, attr.DecodeFromBytes(in))
+	ls := attr.Extract()
+	require.NotNil(t, ls.Prefix.Srv6Locator)
+	assert.Equal(t, LsSrv6Locator{Flags: 0x80, Algorithm: 0, Metric: 10}, *ls.Prefix.Srv6Locator)
+	wire, err := attr.Serialize()
+	require.NoError(t, err)
+	assert.Equal(t, in, wire)
+
+	built := PathAttributeLs{
+		PathAttribute: PathAttribute{Flags: attr.Flags, Type: BGP_ATTR_TYPE_LS},
+		TLVs:          NewLsAttributeTLVs(ls),
+	}
+	wire, err = built.Serialize()
+	require.NoError(t, err)
+	assert.Equal(t, in, wire)
+
+	none := PathAttributeLs{}
+	require.NoError(t, none.DecodeFromBytes([]byte{0x80, 0x1d, 0x08, 0x04, 0x83, 0x00, 0x04, 0x00, 0x00, 0x00, 0x14}))
+	assert.Nil(t, none.Extract().Prefix.Srv6Locator)
+}
+
 // Test_PathAttributeLs_MultiPrefixSID confirms that the Extract path
 // aggregates every Prefix-SID TLV observed on the same Prefix NLRI
 // instead of overwriting earlier entries. Regression test for the
@@ -5874,6 +7052,40 @@ func Test_PathAttributeLs_MultiPrefixSID(t *testing.T) {
 		assert.Equal(uint8(128), ls.Prefix.SrPrefixSIDs[1].Algorithm)
 		assert.Equal(uint32(100501), ls.Prefix.SrPrefixSIDs[1].SID)
 	}
+}
+
+func Test_PathAttributeLs_PrefixMetric(t *testing.T) {
+	assert := assert.New(t)
+
+	in := []byte{
+		0x80, 0x29, 0x0d, // Optional attribute, BGP_ATTR_TYPE_LS, length 13
+		0x04, 0x80, 0x00, 0x01, 0x00, // IGP Flags, none set
+		0x04, 0x83, 0x00, 0x04, 0x00, 0x00, 0x00, 0x14, // Prefix Metric 20
+	}
+
+	attr := PathAttributeLs{}
+	assert.NoError(attr.DecodeFromBytes(in))
+
+	ls := attr.Extract()
+	if assert.NotNil(ls.Prefix.PrefixMetric) {
+		assert.Equal(uint32(20), *ls.Prefix.PrefixMetric)
+	}
+
+	// A Prefix NLRI without the TLV leaves the metric unset rather
+	// than reporting 0, a valid metric.
+	none := PathAttributeLs{}
+	assert.NoError(none.DecodeFromBytes([]byte{0x80, 0x29, 0x05, 0x04, 0x80, 0x00, 0x01, 0x00}))
+	assert.Nil(none.Extract().Prefix.PrefixMetric)
+
+	tlvs := NewLsAttributeTLVs(ls)
+	found := false
+	for _, tlv := range tlvs {
+		if m, ok := tlv.(*LsTLVPrefixMetric); ok {
+			found = true
+			assert.Equal(uint32(20), m.Metric)
+		}
+	}
+	assert.True(found)
 }
 
 func Test_PathAttributeLs_DualStackAdjacencySID(t *testing.T) {
@@ -6243,6 +7455,156 @@ func Test_LsTLVSrv6EndXSID(t *testing.T) {
 	}
 }
 
+func TestLsTLVSrv6EndXSIDChildRoundTrip(t *testing.T) {
+	sid := netip.MustParseAddr("2001:db8::1")
+	base := append([]byte{0, 57, 0, 128, 100, 0}, sid.AsSlice()...)
+	zero := []byte{0x04, 0xe4, 0, 4, 0, 0, 0, 0}
+	nonzero := []byte{0x04, 0xe4, 0, 4, 32, 16, 24, 8}
+	overlong := []byte{0x04, 0xe4, 0, 4, 128, 1, 0, 0}
+	unknown := []byte{0xff, 0xfe, 0, 4, 1, 2, 3, 4}
+	otherUnknown := []byte{0xff, 0xfd, 0, 1, 5}
+	endpointBehavior := []byte{0x04, 0xe2, 0, 1, 5}
+	nonzeroFields := LsSrv6SIDStructure{LocalBlock: 32, LocalNode: 16, LocalFunc: 24, LocalArg: 8}
+	overlongFields := LsSrv6SIDStructure{LocalBlock: 128, LocalNode: 1}
+	zeroStructure := NewLsTLVSrv6SIDStructure(&LsSrv6SIDStructure{})
+	nonzeroStructure := NewLsTLVSrv6SIDStructure(&nonzeroFields)
+	overlongStructure := NewLsTLVSrv6SIDStructure(&overlongFields)
+	opaqueUnknown := &lsTLVUnknown{LsTLV: LsTLV{Type: 0xfffe, Length: 4}, Value: []byte{1, 2, 3, 4}}
+	opaqueOtherUnknown := &lsTLVUnknown{LsTLV: LsTLV{Type: 0xfffd, Length: 1}, Value: []byte{5}}
+	opaqueEndpointBehavior := &lsTLVUnknown{
+		LsTLV: LsTLV{Type: LS_TLV_SRV6_ENDPOINT_BEHAVIOR, Length: 1},
+		Value: []byte{5},
+	}
+	for _, test := range []struct {
+		name          string
+		children      []byte
+		wantChildren  []LsTLVInterface
+		wantStructure LsSrv6SIDStructure
+	}{
+		{name: "absent"},
+		{name: "explicit zero", children: zero, wantChildren: []LsTLVInterface{zeroStructure}},
+		{
+			name:          "nonzero",
+			children:      nonzero,
+			wantChildren:  []LsTLVInterface{nonzeroStructure},
+			wantStructure: nonzeroFields,
+		},
+		{
+			name:          "structure sum exceeds 128 bits",
+			children:      overlong,
+			wantChildren:  []LsTLVInterface{overlongStructure},
+			wantStructure: overlongFields,
+		},
+		{
+			name:         "unknown only",
+			children:     slices.Concat(unknown, unknown),
+			wantChildren: []LsTLVInterface{opaqueUnknown, opaqueUnknown},
+		},
+		{
+			name:         "sixteen bytes of children",
+			children:     slices.Concat(unknown, zero),
+			wantChildren: []LsTLVInterface{opaqueUnknown, zeroStructure},
+		},
+		{
+			name:          "unknown on both sides",
+			children:      slices.Concat(unknown, nonzero, otherUnknown),
+			wantChildren:  []LsTLVInterface{opaqueUnknown, nonzeroStructure, opaqueOtherUnknown},
+			wantStructure: nonzeroFields,
+		},
+		{
+			name:          "repeated structure",
+			children:      slices.Concat(nonzero, unknown, zero),
+			wantChildren:  []LsTLVInterface{nonzeroStructure, opaqueUnknown, zeroStructure},
+			wantStructure: nonzeroFields,
+		},
+		{
+			name:         "endpoint behavior remains opaque",
+			children:     endpointBehavior,
+			wantChildren: []LsTLVInterface{opaqueEndpointBehavior},
+		},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			value := slices.Concat(base, test.children)
+			header := LsTLV{Type: LS_TLV_SRV6_END_X_SID, Length: uint16(len(value))}
+			wire, err := header.Serialize(value)
+			require.NoError(t, err)
+
+			input := bytes.Clone(wire)
+			var decoded LsTLVSrv6EndXSID
+			require.NoError(t, decoded.DecodeFromBytes(input))
+			clear(input)
+
+			assert.Equal(t, []netip.Addr{sid}, decoded.SIDs)
+			require.Len(t, decoded.SubTLVs, len(test.wantChildren))
+			for i, child := range test.wantChildren {
+				assert.Equal(t, child, decoded.SubTLVs[i])
+			}
+			assert.Equal(t, test.wantStructure, decoded.Extract().Srv6SIDStructure)
+			assert.Equal(t, header, decoded.GetLsTLV())
+			assert.Equal(t, len(wire), decoded.Len())
+			got, err := decoded.Serialize()
+			require.NoError(t, err)
+			assert.Equal(t, wire, got)
+
+			header.Length = uint16(len(base))
+			absent, err := header.Serialize(base)
+			require.NoError(t, err)
+			require.NoError(t, decoded.DecodeFromBytes(absent))
+			assert.Equal(t, []netip.Addr{sid}, decoded.SIDs)
+			assert.Empty(t, decoded.SubTLVs)
+			got, err = decoded.Serialize()
+			require.NoError(t, err)
+			assert.Equal(t, absent, got)
+		})
+	}
+}
+
+func TestLsTLVSrv6EndXSIDConstructedLength(t *testing.T) {
+	sid := netip.MustParseAddr("2001:db8::1")
+	tlv := NewLsTLVSrv6EndXSID(&LsSrv6EndXSID{SIDs: []netip.Addr{sid}})
+	assert.Empty(t, tlv.SubTLVs)
+	assert.Equal(t, 26, tlv.Len())
+	assert.Equal(t, uint16(22), tlv.GetLsTLV().Length)
+
+	tlv.SubTLVs = []LsTLVInterface{NewLsTLVSrv6SIDStructure(&LsSrv6SIDStructure{})}
+	wire, err := tlv.Serialize()
+	require.NoError(t, err)
+	assert.Equal(t, 34, tlv.Len())
+	assert.Equal(t, 34, len(wire))
+	assert.Equal(t, uint16(30), tlv.GetLsTLV().Length)
+	assert.Equal(t, []byte{0x04, 0x52, 0, 30}, wire[:4])
+	assert.Equal(t, []byte{0x04, 0xe4, 0, 4, 0, 0, 0, 0}, wire[26:])
+
+	tlv = NewLsTLVSrv6EndXSID(&LsSrv6EndXSID{
+		SIDs:             []netip.Addr{sid},
+		Srv6SIDStructure: LsSrv6SIDStructure{LocalBlock: 32},
+	})
+	wire, err = tlv.Serialize()
+	require.NoError(t, err)
+	assert.Equal(t, []byte{0x04, 0xe4, 0, 4, 32, 0, 0, 0}, wire[26:])
+}
+
+func TestLsTLVSrv6EndXSIDRejectsMalformedChild(t *testing.T) {
+	for _, test := range []struct {
+		name  string
+		child []byte
+	}{
+		{name: "truncated header", child: []byte{0x04, 0xe4, 0}},
+		{name: "truncated payload", child: []byte{0x04, 0xe4, 0, 4, 32}},
+		{name: "length overflow", child: []byte{0, 0, 0xff, 0xfc}},
+		{name: "wrong structure width", child: []byte{0x04, 0xe4, 0, 1, 32}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			value := append(make([]byte, 22), test.child...)
+			header := LsTLV{Type: LS_TLV_SRV6_END_X_SID, Length: uint16(len(value))}
+			wire, err := header.Serialize(value)
+			require.NoError(t, err)
+			var decoded LsTLVSrv6EndXSID
+			require.Error(t, decoded.DecodeFromBytes(wire))
+		})
+	}
+}
+
 func Test_LsTLVSrv6SIDStructure(t *testing.T) {
 	assert := assert.New(t)
 
@@ -6263,6 +7625,10 @@ func Test_LsTLVSrv6SIDStructure(t *testing.T) {
 			0x04, 0xe4, 0x00, 0x03, // Incorrect length (should be 4)
 			0x28, 0x28, 0x10,
 		}, "", true, false},
+		{[]byte{
+			0x04, 0xe4, 0, 4,
+			128, 1, 0, 0,
+		}, "{SRv6 SID Structure: LocalBlock:128 LocalNode:1 LocalFunc:0 LocalArg:0}", false, true},
 	}
 
 	for _, test := range tests {
@@ -6357,16 +7723,6 @@ func Test_LsTLVSrv6EndpointBehavior(t *testing.T) {
 	}
 }
 
-func TestParseSubTLVsOverflow(t *testing.T) {
-	l := &LsTLVSrv6EndXSID{}
-
-	// tlvLen = 65532 (0xFFFC) makes (uint16(4) + tlvLen) wrap to 0 in the buggy code.
-	data := []byte{0x00, 0x00, 0xFF, 0xFC}
-	if err := l.parseSubTLVs(data); err == nil {
-		t.Fatal("expected error for truncated Sub-TLV")
-	}
-}
-
 // Test for issue #3292: 2-byte AS_PATH decoding with explicit option
 func TestAsPathDecoding2Byte(t *testing.T) {
 	// AS_PATH with values 100, 200, 300 encoded as 2-byte AS
@@ -6444,8 +7800,9 @@ func TestAsPathDecoding4Byte(t *testing.T) {
 // The previous implementation mutated the parent Length field as a side
 // effect when skipping unknown sub-TLVs and used a wrong upper bound for the
 // length sanity check (`l.Length` instead of `len(tlv)`). After the fix the
-// parent Length must remain unchanged and unknown sub-TLVs must be silently
-// skipped without affecting the parsing of known sub-TLVs.
+// parent Length must remain unchanged and unknown sub-TLVs must be kept as
+// opaque sub-TLVs (RFC 9552 Section 5.1) without affecting the parsing of
+// known sub-TLVs.
 
 func Test_LsTLVNodeDescriptor_UnknownSubTLV(t *testing.T) {
 	tests := []struct {
@@ -6460,10 +7817,10 @@ func Test_LsTLVNodeDescriptor_UnknownSubTLV(t *testing.T) {
 				0x01, 0x00, 0x00, 0x1a, // Local Node Desc TLV, value length=26
 				0x02, 0x00, 0x00, 0x04, 0x07, 0x07, 0x07, 0x07, // TLV ASN: 117901063
 				0x02, 0x03, 0x00, 0x06, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, // TLV IGP Router ID: 0102.0304.0506
-				0x0f, 0xff, 0x00, 0x04, 0xaa, 0xbb, 0xcc, 0xdd, // Unknown sub-TLV (type 0x0fff): must be skipped
+				0x0f, 0xff, 0x00, 0x04, 0xaa, 0xbb, 0xcc, 0xdd, // Unknown sub-TLV (type 0x0fff): kept as is
 			},
 			wantLength:     26,
-			wantSubTLVsLen: 2,
+			wantSubTLVsLen: 3,
 		},
 		{
 			// Per RFC 7752 Section 3.2.1.4 sub-TLVs in a Node Descriptor must be in
@@ -6474,11 +7831,11 @@ func Test_LsTLVNodeDescriptor_UnknownSubTLV(t *testing.T) {
 				0x01, 0x00, 0x00, 0x20, // Local Node Desc TLV, value length=32
 				0x02, 0x00, 0x00, 0x04, 0x07, 0x07, 0x07, 0x07, // TLV ASN: 117901063
 				0x02, 0x03, 0x00, 0x06, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, // TLV IGP Router ID: 0102.0304.0506
-				0x0f, 0xfe, 0x00, 0x02, 0x01, 0x02, // Unknown sub-TLV #1 (type 0x0ffe): must be skipped
-				0x0f, 0xff, 0x00, 0x04, 0x03, 0x04, 0x05, 0x06, // Unknown sub-TLV #2 (type 0x0fff): must be skipped
+				0x0f, 0xfe, 0x00, 0x02, 0x01, 0x02, // Unknown sub-TLV #1 (type 0x0ffe): kept as is
+				0x0f, 0xff, 0x00, 0x04, 0x03, 0x04, 0x05, 0x06, // Unknown sub-TLV #2 (type 0x0fff): kept as is
 			},
 			wantLength:     32,
-			wantSubTLVsLen: 2,
+			wantSubTLVsLen: 4,
 		},
 	}
 
@@ -6489,8 +7846,8 @@ func Test_LsTLVNodeDescriptor_UnknownSubTLV(t *testing.T) {
 			assert.NoError(tlv.DecodeFromBytes(tt.data))
 			// unknown sub-TLVs in the default branch.
 			assert.Equal(tt.wantLength, tlv.Length,
-				"parent TLV Length must not be mutated when skipping unknown sub-TLVs")
-			// Known sub-TLVs must still be captured.
+				"parent TLV Length must not be mutated by unknown sub-TLVs")
+			// Known and unknown sub-TLVs must be captured.
 			assert.Len(tlv.SubTLVs, tt.wantSubTLVsLen)
 		})
 	}
@@ -6515,7 +7872,7 @@ func Test_LsLinkNLRI_UnknownSubTLV(t *testing.T) {
 				0x01, 0x01, 0x00, 0x12,
 				0x02, 0x00, 0x00, 0x04, 0x07, 0x07, 0x07, 0x07, // TLV ASN: 117901063
 				0x02, 0x03, 0x00, 0x06, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e, 0x0f, // TLV IGP Router ID: 0a0b.0c0d.0e0f
-				// Unknown sub-TLV (type 0x0fff): must be skipped
+				// Unknown sub-TLV (type 0x0fff): kept as is
 				0x0f, 0xff, 0x00, 0x02, 0xaa, 0xbb,
 			},
 		},
@@ -6533,9 +7890,9 @@ func Test_LsLinkNLRI_UnknownSubTLV(t *testing.T) {
 				0x01, 0x01, 0x00, 0x12,
 				0x02, 0x00, 0x00, 0x04, 0x07, 0x07, 0x07, 0x07, // TLV ASN: 117901063
 				0x02, 0x03, 0x00, 0x06, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e, 0x0f, // TLV IGP Router ID: 0a0b.0c0d.0e0f
-				// Unknown sub-TLV #1 (type 0x0fff): must be skipped
+				// Unknown sub-TLV #1 (type 0x0fff): kept as is
 				0x0f, 0xff, 0x00, 0x02, 0xaa, 0xbb,
-				// Unknown sub-TLV #2 (type 0x0fff): must be skipped
+				// Unknown sub-TLV #2 (type 0x0fff): kept as is
 				0x0f, 0xff, 0x00, 0x04, 0x01, 0x02, 0x03, 0x04,
 			},
 		},
@@ -6575,7 +7932,7 @@ func Test_LsPrefixV4NLRI_UnknownSubTLV(t *testing.T) {
 				0x02, 0x03, 0x00, 0x06, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, // TLV IGP Router ID: 0102.0304.0506
 				// IP Reachability Info, value length=4: prefix-len=24, prefix=10.0.0
 				0x01, 0x09, 0x00, 0x04, 0x18, 0x0a, 0x00, 0x00,
-				// Unknown sub-TLV (type 0x0fff): must be skipped
+				// Unknown sub-TLV (type 0x0fff): kept as is
 				0x0f, 0xff, 0x00, 0x02, 0xaa, 0xbb,
 			},
 		},
@@ -6591,9 +7948,9 @@ func Test_LsPrefixV4NLRI_UnknownSubTLV(t *testing.T) {
 				0x02, 0x03, 0x00, 0x06, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, // TLV IGP Router ID: 0102.0304.0506
 				// IP Reachability Info, value length=4: prefix-len=24, prefix=10.0.0
 				0x01, 0x09, 0x00, 0x04, 0x18, 0x0a, 0x00, 0x00,
-				// Unknown sub-TLV #1 (type 0x0fff): must be skipped
+				// Unknown sub-TLV #1 (type 0x0fff): kept as is
 				0x0f, 0xff, 0x00, 0x02, 0xaa, 0xbb,
-				// Unknown sub-TLV #2 (type 0x0fff): must be skipped
+				// Unknown sub-TLV #2 (type 0x0fff): kept as is
 				0x0f, 0xff, 0x00, 0x04, 0x01, 0x02, 0x03, 0x04,
 			},
 		},
@@ -6633,7 +7990,7 @@ func Test_LsPrefixV6NLRI_UnknownSubTLV(t *testing.T) {
 				0x01, 0x09, 0x00, 0x09,
 				0x40,
 				0x20, 0x01, 0x0d, 0xb8, 0x00, 0x00, 0x00, 0x00,
-				// Unknown sub-TLV (type 0x0fff): must be skipped
+				// Unknown sub-TLV (type 0x0fff): kept as is
 				0x0f, 0xff, 0x00, 0x02, 0xaa, 0xbb,
 			},
 		},
@@ -6651,9 +8008,9 @@ func Test_LsPrefixV6NLRI_UnknownSubTLV(t *testing.T) {
 				0x01, 0x09, 0x00, 0x09,
 				0x40,
 				0x20, 0x01, 0x0d, 0xb8, 0x00, 0x00, 0x00, 0x00,
-				// Unknown sub-TLV #1 (type 0x0fff): must be skipped
+				// Unknown sub-TLV #1 (type 0x0fff): kept as is
 				0x0f, 0xff, 0x00, 0x02, 0xaa, 0xbb,
-				// Unknown sub-TLV #2 (type 0x0fff): must be skipped
+				// Unknown sub-TLV #2 (type 0x0fff): kept as is
 				0x0f, 0xff, 0x00, 0x04, 0x01, 0x02, 0x03, 0x04,
 			},
 		},
@@ -7745,5 +9102,199 @@ func TestEVPNIPMSISerializeLayout(t *testing.T) {
 		if decoded.ETag != route.ETag || decoded.EC.String() != route.EC.String() {
 			t.Fatalf("round-trip changed route: %s", decoded.String())
 		}
+	}
+}
+
+// RFC 9552 Section 5.1: unknown and unsupported TLVs must be preserved and
+// propagated within the NLRI. The NLRI is the key of a link-state object,
+// and the RIB keys a BGP-LS destination on the serialized NLRI, so a TLV
+// dropped on decode merges two objects into one destination and is missing
+// from the NLRI that is re-advertised.
+func Test_LsAddrPrefixKeepsUnknownTLVs(t *testing.T) {
+	unknown := tlvBytes(65000, []byte{1, 2, 3, 4})
+	nodeDesc := func(typ uint16, sub ...[]byte) []byte {
+		return tlvBytes(typ, append([][]byte{tlvBytes(512, be32(65001)), tlvBytes(515, []byte{0, 0, 0, 0, 0, 1})}, sub...)...)
+	}
+	linkID := tlvBytes(258, be32(1), be32(2))
+	reach4 := tlvBytes(265, []byte{24, 10, 0, 0})
+	reach6 := tlvBytes(265, []byte{64}, ip6("2001:db8::")[:8])
+	sid := tlvBytes(518, ip6("2001:db8::1"))
+
+	for _, tt := range []struct {
+		name    string
+		with    []byte
+		without []byte
+	}{
+		{
+			"node",
+			lsNLRIBytes(1, 2, 0, nodeDesc(256), unknown),
+			lsNLRIBytes(1, 2, 0, nodeDesc(256)),
+		},
+		{
+			"node descriptor sub-TLV",
+			lsNLRIBytes(1, 2, 0, nodeDesc(256, unknown)),
+			lsNLRIBytes(1, 2, 0, nodeDesc(256)),
+		},
+		{
+			"link",
+			lsNLRIBytes(2, 2, 0, nodeDesc(256), nodeDesc(257), linkID, unknown),
+			lsNLRIBytes(2, 2, 0, nodeDesc(256), nodeDesc(257), linkID),
+		},
+		{
+			"prefix v4",
+			lsNLRIBytes(3, 2, 0, nodeDesc(256), reach4, unknown),
+			lsNLRIBytes(3, 2, 0, nodeDesc(256), reach4),
+		},
+		{
+			"prefix v6",
+			lsNLRIBytes(4, 2, 0, nodeDesc(256), reach6, unknown),
+			lsNLRIBytes(4, 2, 0, nodeDesc(256), reach6),
+		},
+		{
+			"srv6 sid",
+			lsNLRIBytes(6, 2, 0, nodeDesc(256), tlvBytes(263, []byte{0, 2}), unknown, sid),
+			lsNLRIBytes(6, 2, 0, nodeDesc(256), tlvBytes(263, []byte{0, 2}), sid),
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			nlri := &LsAddrPrefix{}
+			require.NoError(t, nlri.decodeFromBytes(tt.with))
+			got, err := nlri.Serialize()
+			require.NoError(t, err)
+			assert.Equal(t, tt.with, got)
+
+			other := &LsAddrPrefix{}
+			require.NoError(t, other.decodeFromBytes(tt.without))
+			key, err := other.Serialize()
+			require.NoError(t, err)
+			assert.NotEqual(t, key, got)
+		})
+	}
+}
+
+// RFC 9552 Section 5.1: the TLVs within an NLRI are in ascending order by
+// type, so an SRv6 SID NLRI built from its descriptor fields must serialize
+// to the same key as the one decoded from the wire.
+func Test_LsSrv6SIDNLRIHandBuiltTLVOrder(t *testing.T) {
+	data := lsNLRIBytes(6, 2, 0,
+		tlvBytes(256, tlvBytes(512, be32(65001)), tlvBytes(515, []byte{0, 0, 0, 0, 0, 1})),
+		tlvBytes(263, []byte{0, 2}),
+		tlvBytes(518, ip6("2001:db8::1")))
+
+	decoded := &LsAddrPrefix{}
+	require.NoError(t, decoded.decodeFromBytes(data))
+	d := decoded.NLRI.(*LsSrv6SIDNLRI)
+
+	built := &LsAddrPrefix{
+		Type: LS_NLRI_TYPE_SRV6_SID,
+		NLRI: &LsSrv6SIDNLRI{
+			LsNLRI:        d.LsNLRI,
+			LocalNodeDesc: d.LocalNodeDesc,
+			MultiTopoID:   d.MultiTopoID,
+			Srv6SIDInfo:   d.Srv6SIDInfo,
+		},
+	}
+	got, err := built.Serialize()
+	require.NoError(t, err)
+	assert.Equal(t, data, got)
+}
+
+func Test_PmsiTunnelIngressReplRejectsBadIdentifier(t *testing.T) {
+	for _, tc := range []struct {
+		id    []byte
+		valid bool
+	}{
+		{nil, false},
+		{[]byte{10, 0}, false},
+		{[]byte{10, 0, 0, 1}, true},
+		{[]byte{10, 0, 0, 1, 2}, false},
+		{netip.MustParseAddr("2001:db8::1").AsSlice(), true},
+	} {
+		// Flags, ingress replication tunnel type, MPLS label and the tunnel identifier.
+		v := append([]byte{0x00, 0x06, 0x00, 0x00, 0x10}, tc.id...)
+		data := append([]byte{0xc0, byte(BGP_ATTR_TYPE_PMSI_TUNNEL), byte(len(v))}, v...)
+
+		p := &PathAttributePmsiTunnel{}
+		err := p.DecodeFromBytes(data)
+		if !tc.valid {
+			assert.Error(t, err, "identifier %x", tc.id)
+			continue
+		}
+		require.NoError(t, err, "identifier %x", tc.id)
+		b, err := p.Serialize()
+		require.NoError(t, err)
+		assert.Equal(t, data, b, "identifier %x", tc.id)
+	}
+}
+
+func Test_CommunityAttrsRejectZeroLength(t *testing.T) {
+	// RFC 7606 Sections 7.8, 7.14 and 7.15 and RFC 8092 Section 6
+	// consider these attributes malformed unless their length is a
+	// non-zero multiple of the size of one community.
+	for _, tc := range []struct {
+		typ BGPAttrType
+		one []byte
+	}{
+		{BGP_ATTR_TYPE_COMMUNITIES, []byte{0xfd, 0xe8, 0x00, 0x64}},
+		{BGP_ATTR_TYPE_EXTENDED_COMMUNITIES, []byte{0x00, 0x02, 0xfd, 0xe8, 0x00, 0x00, 0x00, 0x64}},
+		{BGP_ATTR_TYPE_IP6_EXTENDED_COMMUNITIES, append(append([]byte{0x00, 0x02}, netip.MustParseAddr("2001:db8::1").AsSlice()...), 0x00, 0x64)},
+		{BGP_ATTR_TYPE_LARGE_COMMUNITY, []byte{0x00, 0x00, 0xfd, 0xe8, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x02}},
+	} {
+		for _, value := range [][]byte{nil, tc.one} {
+			attrs := []byte{
+				0x40, 0x01, 0x01, 0x00, // ORIGIN
+				0x40, 0x02, 0x00, // AS_PATH
+				0x40, 0x03, 0x04, 0x0a, 0x00, 0x00, 0x01, // NEXT_HOP
+				0xc0, byte(tc.typ), byte(len(value)),
+			}
+			attrs = append(attrs, value...)
+			buf := []byte{0x00, 0x00, 0x00, byte(len(attrs))}
+			buf = append(buf, attrs...)
+			buf = append(buf, 0x18, 0xc0, 0x00, 0x02) // 192.0.2.0/24
+
+			err := (&BGPUpdate{}).DecodeFromBytes(buf)
+			if len(value) > 0 {
+				assert.NoError(t, err, "%s of %d octets", tc.typ, len(value))
+				continue
+			}
+			require.Error(t, err, "empty %s", tc.typ)
+			assert.Equal(t, ERROR_HANDLING_TREAT_AS_WITHDRAW, err.(*MessageError).ErrorHandling, "empty %s", tc.typ)
+		}
+	}
+}
+
+// The labeled and VPN constructors mask the prefix, as NewIPAddrPrefix
+// does and as a decoded NLRI is. Otherwise a path added with host bits set
+// would be stored apart from the same prefix received from a peer.
+func TestLabeledPrefixConstructorsMask(t *testing.T) {
+	rd := NewRouteDistinguisherTwoOctetAS(65000, 1)
+	for _, s := range []string{"10.20.1.5/24", "2001:db8::1/32"} {
+		prefix := netip.MustParsePrefix(s)
+		masked := prefix.Masked()
+
+		lu, err := NewLabeledIPAddrPrefix(prefix, *NewMPLSLabelStack(100))
+		require.NoError(t, err)
+		require.Equal(t, masked, lu.Prefix, s)
+
+		vpn, err := NewLabeledVPNIPAddrPrefix(prefix, *NewMPLSLabelStack(100), rd)
+		require.NoError(t, err)
+		require.Equal(t, masked, vpn.Prefix, s)
+
+		// A decoded NLRI has the same prefix.
+		luFamily, vpnFamily := RF_IPv4_MPLS, RF_IPv4_VPN
+		if prefix.Addr().Is6() {
+			luFamily, vpnFamily = RF_IPv6_MPLS, RF_IPv6_VPN
+		}
+		buf, err := lu.Serialize()
+		require.NoError(t, err)
+		decodedLU, err := NLRIFromSlice(luFamily, buf)
+		require.NoError(t, err)
+		require.Equal(t, masked, decodedLU.(*LabeledIPAddrPrefix).Prefix, s)
+
+		buf, err = vpn.Serialize()
+		require.NoError(t, err)
+		decodedVPN, err := NLRIFromSlice(vpnFamily, buf)
+		require.NoError(t, err)
+		require.Equal(t, masked, decodedVPN.(*LabeledVPNIPAddrPrefix).Prefix, s)
 	}
 }

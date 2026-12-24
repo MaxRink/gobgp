@@ -19,7 +19,9 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
 	tspb "google.golang.org/protobuf/types/known/timestamppb"
 )
@@ -76,6 +78,26 @@ func TestNewPeerGroupFromAPIStructRejectsInvalidAllowOwnAsn(t *testing.T) {
 		},
 	})
 	assert.ErrorContains(t, err, "allow_own_asn is out of range")
+}
+
+func TestNewNeighborFromAPIStructIgnoresStateCapabilities(t *testing.T) {
+	// A capability with no value used to make UnmarshalCapabilities
+	// dereference nil.
+	pconf, err := newNeighborFromAPIStruct(&api.Peer{
+		Conf: &api.PeerConf{
+			NeighborAddress: "192.0.2.1",
+			PeerAsn:         65001,
+		},
+		State: &api.PeerState{
+			LocalCap:  []*api.Capability{{Cap: &api.Capability_MultiProtocol{}}},
+			RemoteCap: []*api.Capability{{Cap: &api.Capability_GracefulRestart{}}},
+			RouterId:  "192.0.2.2",
+		},
+	})
+	require.NoError(t, err)
+	assert.Empty(t, pconf.State.LocalCapabilityList)
+	assert.Empty(t, pconf.State.RemoteCapabilityList)
+	assert.Equal(t, netip.MustParseAddr("192.0.2.2"), pconf.State.RemoteRouterId)
 }
 
 func TestNewNeighborFromAPIStructTcpAo(t *testing.T) {
@@ -834,6 +856,55 @@ func TestNewPrefixFromApiStructRTC(t *testing.T) {
 	assert.True(t, p.Prefix.Contains(full.Prefix.Addr()))
 }
 
+func TestNewNexthopActionFromApiStruct(t *testing.T) {
+	tests := []struct {
+		in   *api.NexthopAction
+		want string
+	}{
+		{&api.NexthopAction{Self: true}, "self"},
+		{&api.NexthopAction{Unchanged: true}, "unchanged"},
+		{&api.NexthopAction{PeerAddress: true}, "peer-address"},
+		{&api.NexthopAction{Address: "192.0.2.1"}, "192.0.2.1"},
+		{&api.NexthopAction{Address: "self"}, "self"},
+	}
+	for _, tt := range tests {
+		a, err := newNexthopActionFromApiStruct(tt.in)
+		require.NoError(t, err)
+		assert.Equal(t, tt.want, a.String())
+	}
+
+	// Only one option can be applied, so a combination is rejected
+	// instead of silently dropping all but one of them.
+	for _, in := range []*api.NexthopAction{
+		{Self: true, Unchanged: true},
+		{Self: true, PeerAddress: true},
+		{Unchanged: true, PeerAddress: true},
+		{Self: true, Address: "192.0.2.1"},
+		{Unchanged: true, Address: "192.0.2.1"},
+		{PeerAddress: true, Address: "192.0.2.1"},
+	} {
+		_, err := newNexthopActionFromApiStruct(in)
+		assert.Error(t, err, "%v", in)
+	}
+}
+
+func TestNewNeighborSetFromApiStructZone(t *testing.T) {
+	ds, err := newDefinedSetFromApiStruct(&api.DefinedSet{
+		DefinedType: api.DefinedType_DEFINED_TYPE_NEIGHBOR,
+		Name:        "ns1",
+		List:        []string{"10.0.0.1/32", "fe80::1%eth0", "fe80::2%eth1/128"},
+	})
+	require.NoError(t, err)
+	assert.Equal(t, []string{"10.0.0.1/32", "fe80::1%eth0/128", "fe80::2%eth1/128"}, ds.List())
+
+	_, err = newDefinedSetFromApiStruct(&api.DefinedSet{
+		DefinedType: api.DefinedType_DEFINED_TYPE_NEIGHBOR,
+		Name:        "ns1",
+		List:        []string{"2001:db8::1%eth0"},
+	})
+	assert.Error(t, err)
+}
+
 // A peer event for a session that has not come up carries no router ID. The
 // field must be an empty string, not the zero netip.Addr's "invalid IP" text.
 func TestGRPCWatchEventPeerUnsetAddresses(t *testing.T) {
@@ -870,7 +941,7 @@ func TestGRPCWatchEventPeerUnsetAddresses(t *testing.T) {
 	// 192.0.2.1 is TEST-NET-1, so the session never comes up and the peer
 	// has no remote router ID.
 	err = s.AddPeer(context.Background(), &api.AddPeerRequest{Peer: &api.Peer{
-		Conf: &api.PeerConf{NeighborAddress: "192.0.2.1", PeerAsn: 65001},
+		Conf: &api.PeerConf{NeighborAddress: "192.0.2.1", PeerAsn: 65001, Description: "test peer"},
 	}})
 	require.NoError(t, err)
 
@@ -882,6 +953,7 @@ func TestGRPCWatchEventPeerUnsetAddresses(t *testing.T) {
 			continue
 		}
 		assert.Equal(t, "", p.Peer.GetState().GetRouterId(), "state.router_id")
+		assert.Equal(t, "test peer", p.Peer.GetConf().GetDescription(), "conf.description")
 		assert.NotEqual(t, api.PeerState_SESSION_STATE_ESTABLISHED, p.Peer.GetState().GetSessionState())
 		return
 	}
@@ -934,6 +1006,43 @@ func TestGRPCListStatementCommunityActionType(t *testing.T) {
 			assert.Equal(t, typ, actions.GetCommunity().GetType(), "community")
 			assert.Equal(t, typ, actions.GetExtCommunity().GetType(), "ext-community")
 			assert.Equal(t, typ, actions.GetLargeCommunity().GetType(), "large-community")
+		})
+	}
+}
+
+// A set-community action must reject a community that is not
+// <0..65535>:<0..65535> instead of storing a different one.
+func TestGRPCAddStatementInvalidCommunity(t *testing.T) {
+	s := NewBgpServer()
+	go s.Serve()
+	err := s.StartBgp(context.Background(), &api.StartBgpRequest{
+		Global: &api.Global{
+			Asn:        1,
+			RouterId:   "1.1.1.1",
+			ListenPort: -1,
+		},
+	})
+	require.NoError(t, err)
+	defer s.StopBgp(context.Background(), &api.StopBgpRequest{})
+
+	for i, c := range []string{"70000:1", "65000:70000", "65000:1:2"} {
+		t.Run(c, func(t *testing.T) {
+			name := fmt.Sprintf("st%d", i)
+			err := s.AddStatement(context.Background(), &api.AddStatementRequest{
+				Statement: &api.Statement{
+					Name: name,
+					Actions: &api.Actions{
+						RouteAction: api.RouteAction_ROUTE_ACTION_ACCEPT,
+						Community:   &api.CommunityAction{Type: api.CommunityAction_TYPE_ADD, Communities: []string{c}},
+					},
+				},
+			})
+			if err == nil {
+				err = s.ListStatement(context.Background(), &api.ListStatementRequest{Name: name}, func(st *api.Statement) {
+					t.Errorf("%q was accepted as %v", c, st.GetActions().GetCommunity().GetCommunities())
+				})
+				require.NoError(t, err)
+			}
 		})
 	}
 }
@@ -1041,4 +1150,350 @@ func TestGRPCListPolicyAndListStatementAgree(t *testing.T) {
 			assert.Equal(t, api.CommunityAction_TYPE_REPLACE, st.GetActions().GetCommunity().GetType())
 		}
 	}
+}
+
+// watchTableEvents starts a WatchEvent whose consumer is held until release is
+// closed, so that the events are read well after they are queued. It returns
+// what the consumer received.
+func watchTableEvents(t *testing.T, s *BgpServer, filters []*api.WatchEventRequest_Table_Filter, release <-chan struct{}) <-chan watchedTableEvent {
+	t.Helper()
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	ch := make(chan watchedTableEvent, 64)
+	// watchEvent registers the watcher and returns, with a status that says
+	// the watch started.
+	err := (&server{bgpServer: s, shared: s.shared}).watchEvent(ctx, &api.WatchEventRequest{
+		Table: &api.WatchEventRequest_Table{Filters: filters},
+	}, func(resp *api.WatchEventResponse, _ time.Time) {
+		select {
+		case <-release:
+		case <-ctx.Done():
+			return
+		}
+		ch <- watchedTableEvent{table: resp.GetTable(), readAt: time.Now()}
+	})
+	require.Equal(t, codes.OK, status.Code(err))
+	return ch
+}
+
+type watchedTableEvent struct {
+	table  *api.WatchEventResponse_TableEvent
+	readAt time.Time
+}
+
+func startWatchTestServer(t *testing.T) *BgpServer {
+	t.Helper()
+	s := NewBgpServer()
+	go s.Serve()
+	t.Cleanup(s.Stop)
+	require.NoError(t, s.StartBgp(context.Background(), &api.StartBgpRequest{
+		Global: &api.Global{Asn: 1, RouterId: "1.1.1.1", ListenPort: -1},
+	}))
+	return s
+}
+
+func addWatchTestPath(t *testing.T, s *BgpServer, prefix string) {
+	t.Helper()
+	nh, err := bgp.NewPathAttributeNextHop(netip.MustParseAddr("192.0.2.1"))
+	require.NoError(t, err)
+	nlri, err := bgp.NewIPAddrPrefix(netip.MustParsePrefix(prefix))
+	require.NoError(t, err)
+	_, err = s.AddPath(apiutil.AddPathRequest{Paths: []*apiutil.Path{{
+		Family: bgp.RF_IPv4_UC,
+		Nlri:   nlri,
+		Attrs:  []bgp.PathAttributeInterface{bgp.NewPathAttributeOrigin(0), nh},
+	}}})
+	require.NoError(t, err)
+}
+
+// A consumer of WatchEvent tells how late it reads from the timestamp of a
+// table event, so it has to be the time the event was queued for the watcher,
+// whatever the type of the event and whatever time the event itself carries.
+func TestGRPCWatchEventTableTimestampIsQueueTime(t *testing.T) {
+	s := startWatchTestServer(t)
+	release := make(chan struct{})
+	ch := watchTableEvents(t, s, []*api.WatchEventRequest_Table_Filter{
+		{Type: api.WatchEventRequest_Table_Filter_TYPE_BEST},
+		{Type: api.WatchEventRequest_Table_Filter_TYPE_ADJIN},
+		{Type: api.WatchEventRequest_Table_Filter_TYPE_POST_POLICY},
+		{Type: api.WatchEventRequest_Table_Filter_TYPE_EOR},
+	}, release)
+
+	// The events the server queues carry times of their own: the receipt of
+	// the UPDATE, the time of the path, or none. Make them all older than the
+	// queueing.
+	old := time.Now().Add(-time.Hour)
+	peer := &table.PeerInfo{
+		AS:      65001,
+		Address: netip.MustParseAddr("192.0.2.2"),
+		ID:      netip.MustParseAddr("192.0.2.2"),
+		LocalID: netip.MustParseAddr("1.1.1.1"),
+	}
+	nh, err := bgp.NewPathAttributeNextHop(netip.MustParseAddr("192.0.2.2"))
+	require.NoError(t, err)
+	newPath := func(prefix string) []*table.Path {
+		nlri, err := bgp.NewIPAddrPrefix(netip.MustParsePrefix(prefix))
+		require.NoError(t, err)
+		return []*table.Path{table.NewPath(bgp.RF_IPv4_UC, peer, bgp.PathNLRI{NLRI: nlri}, false,
+			[]bgp.PathAttributeInterface{bgp.NewPathAttributeOrigin(0), nh}, old, false)}
+	}
+
+	queuedAfter := time.Now()
+	addWatchTestPath(t, s, "10.1.0.0/24") // best path
+	s.notifyWatcher(watchEventTypePreUpdate, &watchEventUpdate{
+		Timestamp: old, PeerAS: peer.AS, PeerAddress: peer.Address, PeerID: peer.ID,
+		PathList: newPath("10.2.0.0/24"),
+	})
+	s.notifyWatcher(watchEventTypePostUpdate, &watchEventUpdate{
+		Timestamp: old, PeerAS: peer.AS, PeerAddress: peer.Address, PeerID: peer.ID,
+		PostPolicy: true, PathList: newPath("10.3.0.0/24"),
+	})
+	s.notifyWatcher(watchEventTypeEor, &watchEventEor{
+		Family: bgp.RF_IPv4_UC, PeerInfo: peer, // no time at all
+	})
+	queuedBefore := time.Now()
+
+	// Read well after the events were queued.
+	time.Sleep(300 * time.Millisecond)
+	close(release)
+
+	seen := make(map[string]bool)
+	deadline := time.After(5 * time.Second)
+	for len(seen) < 4 {
+		select {
+		case r := <-ch:
+			require.NotEmpty(t, r.table.Paths)
+			require.NotNil(t, r.table.Timestamp, "a table event carries a timestamp")
+			require.NoError(t, r.table.Timestamp.CheckValid())
+			ts := r.table.Timestamp.AsTime()
+			key := r.table.Paths[0].String()
+			require.False(t, ts.Before(queuedAfter), "queued before it was: %s, event %s", ts, key)
+			require.False(t, ts.After(queuedBefore), "queued after the last was queued, so not the queue time: %s, event %s", ts, key)
+			require.GreaterOrEqual(t, r.readAt.Sub(ts), 250*time.Millisecond, "the timestamp is the read time: event %s", key)
+			seen[key] = true
+		case <-deadline:
+			t.Fatalf("got %d of 4 events", len(seen))
+		}
+	}
+}
+
+// The events that dump the table when a watch starts are queued at that time,
+// and carry it like the others.
+func TestGRPCWatchEventInitTimestamp(t *testing.T) {
+	s := startWatchTestServer(t)
+	addWatchTestPath(t, s, "10.1.0.0/24")
+	time.Sleep(1100 * time.Millisecond) // the path is older than the watch by more than its resolution
+
+	release := make(chan struct{})
+	queuedAfter := time.Now()
+	ch := watchTableEvents(t, s, []*api.WatchEventRequest_Table_Filter{
+		{Type: api.WatchEventRequest_Table_Filter_TYPE_BEST, Init: true},
+		{Type: api.WatchEventRequest_Table_Filter_TYPE_POST_POLICY, Init: true},
+	}, release)
+	queuedBefore := time.Now()
+	time.Sleep(300 * time.Millisecond)
+	close(release)
+
+	// The best path dump, the post-policy dump and its end-of-RIB marker.
+	for range 3 {
+		select {
+		case r := <-ch:
+			require.NotNil(t, r.table.Timestamp, "an init dump message carries a timestamp")
+			require.NoError(t, r.table.Timestamp.CheckValid())
+			ts := r.table.Timestamp.AsTime()
+			require.False(t, ts.Before(queuedAfter), "queued before the watch started: %s", ts)
+			require.False(t, ts.After(queuedBefore), "queued after the watch started: %s", ts)
+		case <-time.After(5 * time.Second):
+			t.Fatal("no table event")
+		}
+	}
+}
+
+// Peer disconnect details must survive the native-to-gRPC WatchEvent adapter.
+func TestGRPCWatchEventPeerDisconnectReason(t *testing.T) {
+	s := startWatchTestServer(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	nativeEvents := make(chan apiutil.PeerState, 1)
+	require.NoError(t, s.WatchEvent(ctx, WatchEventMessageCallbacks{
+		OnPeerUpdate: func(peer *apiutil.WatchEventMessage_PeerEvent, _ time.Time) {
+			if peer.Type == apiutil.PEER_EVENT_INIT || peer.Type == apiutil.PEER_EVENT_STATE {
+				nativeEvents <- peer.Peer.State
+			}
+		},
+	}, WatchPeer()))
+	grpcEvents := make(chan *api.PeerState, 1)
+	err := (&server{bgpServer: s, shared: s.shared}).watchEvent(ctx,
+		&api.WatchEventRequest{Peer: &api.WatchEventRequest_Peer{}},
+		func(resp *api.WatchEventResponse, _ time.Time) {
+			peer := resp.GetPeer()
+			if peer.GetType() == api.WatchEventResponse_PeerEvent_TYPE_INIT || peer.GetType() == api.WatchEventResponse_PeerEvent_TYPE_STATE {
+				grpcEvents <- peer.GetPeer().GetState()
+			}
+		})
+	require.Equal(t, codes.OK, status.Code(err))
+
+	for _, tc := range []struct {
+		name    string
+		event   watchEventPeer
+		reason  api.PeerState_DisconnectReason
+		message string
+	}{
+		{
+			name: "hold timer expired",
+			event: watchEventPeer{
+				Type: apiutil.PEER_EVENT_STATE, State: bgp.BGP_FSM_IDLE,
+				StateReason: newfsmStateReason(fsmHoldTimerExpired, nil, nil),
+			},
+			reason: api.PeerState_DISCONNECT_REASON_HOLD_TIMER_EXPIRED, message: "hold-timer-expired",
+		},
+		{
+			name: "graceful restart",
+			event: watchEventPeer{
+				Type: apiutil.PEER_EVENT_STATE, State: bgp.BGP_FSM_IDLE, Graceful: true,
+				StateReason: newfsmStateReason(fsmReadFailed, nil, nil),
+			},
+			reason: api.PeerState_DISCONNECT_REASON_GRACEFUL_RESTART, message: "graceful-restart",
+		},
+		{
+			name:   "init without reason",
+			event:  watchEventPeer{Type: apiutil.PEER_EVENT_INIT, State: bgp.BGP_FSM_IDLE},
+			reason: api.PeerState_DISCONNECT_REASON_UNSPECIFIED,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s.notifyWatcher(watchEventTypePeerState, &tc.event)
+			var native apiutil.PeerState
+			select {
+			case native = <-nativeEvents:
+			case <-ctx.Done():
+				t.Fatal("timeout waiting for native peer event")
+			}
+			assert.Equal(t, tc.reason, native.DisconnectReason)
+			assert.Equal(t, tc.message, native.DisconnectMessage)
+			select {
+			case state := <-grpcEvents:
+				assert.Equal(t, native.DisconnectReason, state.GetDisconnectReason())
+				assert.Equal(t, native.DisconnectMessage, state.GetDisconnectMessage())
+			case <-ctx.Done():
+				t.Fatal("timeout waiting for gRPC peer event")
+			}
+		})
+	}
+}
+
+// A labeled-unicast or VPN path added through the API with host bits set in
+// its prefix is stored under the masked prefix, as the same NLRI received
+// from a peer is. A path added later with the masked prefix replaces it,
+// and a lookup by the masked prefix finds it.
+func TestAddPathMasksLabeledPrefix(t *testing.T) {
+	s := startContextServer(t)
+	g := &server{bgpServer: s, shared: s.shared}
+	ctx := context.Background()
+	nh, err := bgp.NewPathAttributeNextHop(netip.MustParseAddr("10.0.0.1"))
+	require.NoError(t, err)
+	attrs := []bgp.PathAttributeInterface{bgp.NewPathAttributeOrigin(0), nh}
+	rd := bgp.NewRouteDistinguisherTwoOctetAS(65000, 1)
+
+	lu, err := bgp.NewLabeledIPAddrPrefix(netip.MustParsePrefix("10.20.1.0/24"), *bgp.NewMPLSLabelStack(100))
+	require.NoError(t, err)
+	vpn, err := bgp.NewLabeledVPNIPAddrPrefix(netip.MustParsePrefix("10.20.1.0/24"), *bgp.NewMPLSLabelStack(100), rd)
+	require.NoError(t, err)
+
+	for _, tc := range []struct {
+		family    bgp.Family
+		nlri      bgp.NLRI
+		setPrefix func(*api.NLRI, string)
+		lookups   []*api.TableLookupPrefix
+	}{
+		{bgp.RF_IPv4_MPLS, lu, func(n *api.NLRI, a string) { n.GetLabeledPrefix().Prefix = a }, []*api.TableLookupPrefix{
+			{Prefix: "10.20.1.0/24"},
+			{Prefix: "10.20.1.5"},
+			{Prefix: "10.20.0.0/16", Type: api.TableLookupPrefix_TYPE_LONGER},
+		}},
+		{bgp.RF_IPv4_VPN, vpn, func(n *api.NLRI, a string) { n.GetLabeledVpnIpPrefix().Prefix = a }, []*api.TableLookupPrefix{
+			{Prefix: "10.20.1.0/24", Rd: "65000:1"},
+			{Prefix: "10.20.1.0/24"},
+		}},
+	} {
+		f := &api.Family{Afi: api.Family_Afi(tc.family.Afi()), Safi: api.Family_Safi(tc.family.Safi())}
+		// The same prefix, first with host bits set, then masked.
+		for _, addr := range []string{"10.20.1.5", "10.20.1.0"} {
+			p, err := apiutil.NewPath(tc.family, tc.nlri, false, attrs, time.Now())
+			require.NoError(t, err)
+			tc.setPrefix(p.Nlri, addr)
+			_, err = g.AddPath(ctx, &api.AddPathRequest{TableType: api.TableType_TABLE_TYPE_GLOBAL, Path: p})
+			require.NoError(t, err)
+		}
+
+		list := func(prefixes ...*api.TableLookupPrefix) []*api.Destination {
+			var out []*api.Destination
+			require.NoError(t, g.listPath(ctx, &api.ListPathRequest{
+				TableType: api.TableType_TABLE_TYPE_GLOBAL,
+				Family:    f,
+				Prefixes:  prefixes,
+			}, func(d *api.Destination) { out = append(out, d) }))
+			return out
+		}
+		dsts := list()
+		require.Len(t, dsts, 1, tc.family)
+		require.Contains(t, dsts[0].Prefix, "10.20.1.0/24", tc.family)
+		require.Len(t, dsts[0].Paths, 1, tc.family)
+
+		for _, l := range tc.lookups {
+			require.Len(t, list(l), 1, "%s rd %q", tc.family, l.Rd)
+		}
+	}
+}
+
+func TestGRPCWatchEventInvalidPeerAddress(t *testing.T) {
+	socketName, err := os.MkdirTemp("", "gobgp-grpc-test-*")
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		_ = os.RemoveAll(socketName)
+	})
+	socketAddr := "unix://" + socketName + "/gobgp.sock"
+
+	s := NewBgpServer(GrpcListenAddress(socketAddr))
+	go s.Serve()
+	defer s.Stop()
+
+	err = s.StartBgp(context.Background(), &api.StartBgpRequest{
+		Global: &api.Global{
+			Asn:        1,
+			RouterId:   "1.1.1.1",
+			ListenPort: -1,
+		},
+	})
+	require.NoError(t, err)
+
+	conn, err := grpc.NewClient(socketAddr, grpc.WithTransportCredentials(insecure.NewCredentials()))
+	require.NoError(t, err)
+	defer conn.Close()
+	client := api.NewGoBgpServiceClient(conn)
+
+	for _, typ := range []api.WatchEventRequest_Table_Filter_Type{
+		api.WatchEventRequest_Table_Filter_TYPE_ADJIN,
+		api.WatchEventRequest_Table_Filter_TYPE_POST_POLICY,
+	} {
+		t.Run(typ.String(), func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			stream, err := client.WatchEvent(ctx, &api.WatchEventRequest{
+				Table: &api.WatchEventRequest_Table{
+					Filters: []*api.WatchEventRequest_Table_Filter{
+						{Type: typ, PeerAddress: "peer.example"},
+					},
+				},
+			})
+			require.NoError(t, err)
+			_, err = stream.Recv()
+			require.Equal(t, codes.InvalidArgument, status.Code(err), "err = %v", err)
+		})
+	}
+
+	// The server must still work.
+	_, err = client.GetBgp(context.Background(), &api.GetBgpRequest{})
+	require.NoError(t, err)
 }

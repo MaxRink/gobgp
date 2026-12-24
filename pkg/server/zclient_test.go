@@ -16,15 +16,19 @@
 package server
 
 import (
+	"context"
 	"io"
 	"log/slog"
 	"math"
 	"net/netip"
+	"syscall"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 
+	"github.com/osrg/gobgp/v4/api"
 	"github.com/osrg/gobgp/v4/internal/pkg/table"
 	"github.com/osrg/gobgp/v4/pkg/config/oc"
 	"github.com/osrg/gobgp/v4/pkg/packet/bgp"
@@ -444,4 +448,137 @@ func TestZebraClientGlobalRibOptions(t *testing.T) {
 	selection, multiPaths = z.globalRibOptions()
 	assert.Equal(t, want, selection)
 	assert.True(t, multiPaths.Enabled)
+}
+
+// newNexthopVrfTestPath returns a path to prefix with the next hop
+// testNextHop, received from a peer at addr in the VRF vrfID.
+func newNexthopVrfTestPath(prefix, addr string, vrfID uint32) *table.Path {
+	nlri, _ := bgp.NewIPAddrPrefix(netip.MustParsePrefix(prefix))
+	nh, _ := bgp.NewPathAttributeNextHop(testNextHop)
+	attrs := []bgp.PathAttributeInterface{
+		bgp.NewPathAttributeOrigin(bgp.BGP_ORIGIN_ATTR_TYPE_INCOMPLETE),
+		nh,
+	}
+	source := &table.PeerInfo{Address: netip.MustParseAddr(addr), VrfID: vrfID}
+	return table.NewPath(bgp.RF_IPv4_UC, source, bgp.PathNLRI{NLRI: nlri}, false, attrs, time.Now(), false)
+}
+
+func TestNexthopVrfID(t *testing.T) {
+	assert.Equal(t, uint32(zebra.DefaultVrf), nexthopVrfID(nil))
+
+	nlri, _ := bgp.NewIPAddrPrefix(netip.MustParsePrefix("10.0.0.0/24"))
+	noSource := table.NewPath(bgp.RF_IPv4_UC, nil, bgp.PathNLRI{NLRI: nlri}, false, nil, time.Now(), false)
+	assert.Equal(t, uint32(zebra.DefaultVrf), nexthopVrfID(noSource))
+
+	assert.Equal(t, uint32(zebra.DefaultVrf), nexthopVrfID(newNexthopVrfTestPath("10.0.0.0/24", "192.0.2.1", 0)))
+	assert.Equal(t, uint32(5), nexthopVrfID(newNexthopVrfTestPath("10.0.0.0/24", "192.0.2.1", 5)))
+	// The VRF stays with the path when the path is cloned.
+	assert.Equal(t, uint32(5), nexthopVrfID(newNexthopVrfTestPath("10.0.0.0/24", "192.0.2.1", 5).Clone(false)))
+}
+
+// Zebra resolves a next hop in each VRF on its own. A NEXTHOP_UPDATE for one
+// VRF must not change the paths in another VRF that have the same next hop
+// address (issue #3649).
+func TestHandleNexthopUpdateVrfScope(t *testing.T) {
+	s := runNewServer(t, 1, "1.1.1.1", -1)
+	defer s.StopBgp(context.Background(), &api.StopBgpRequest{})
+
+	path1 := newNexthopVrfTestPath("10.1.0.0/24", "192.0.2.1", 1)
+	path2 := newNexthopVrfTestPath("10.2.0.0/24", "192.0.2.2", 2)
+	require.NoError(t, s.mgmtOperation(func() error {
+		s.propagateUpdate(nil, []*table.Path{path1, path2})
+		return nil
+	}, true))
+
+	// The next hop is reachable with the metric 10 in both VRFs.
+	z := &zebraClient{
+		server: s,
+		nexthopCache: map[uint32]nexthopStateCache{
+			1: {testNextHop: 10},
+			2: {testNextHop: 10},
+		},
+	}
+
+	// Zebra reports that the next hop is unreachable in VRF 1.
+	unregister := z.handleNexthopUpdate(1, &zebra.NexthopUpdateBody{
+		Prefix: zebra.Prefix{Family: syscall.AF_INET, Prefix: testNextHop},
+	})
+	assert.False(t, unregister)
+	assert.Equal(t, uint32(math.MaxUint32), z.nexthopCache[1][testNextHop])
+	assert.Equal(t, uint32(10), z.nexthopCache[2][testNextHop])
+
+	rib, _, err := s.getRib("", bgp.RF_IPv4_UC, nil)
+	require.NoError(t, err)
+	invalid := make(map[string]bool)
+	for _, path := range rib.GetKnownPathList(table.GLOBAL_RIB_NAME, 0) {
+		invalid[path.GetPrefix()] = path.IsNexthopInvalid
+	}
+	require.Len(t, invalid, 2)
+	assert.True(t, invalid["10.1.0.0/24"], "the path in VRF 1 must be invalid")
+	assert.False(t, invalid["10.2.0.0/24"], "the path in VRF 2 must stay valid")
+
+	// No path in VRF 3 uses the next hop, so it is unregistered there. The
+	// entries of the other VRFs stay.
+	z.nexthopCache[3] = nexthopStateCache{testNextHop: 10}
+	unregister = z.handleNexthopUpdate(3, &zebra.NexthopUpdateBody{
+		Prefix: zebra.Prefix{Family: syscall.AF_INET, Prefix: testNextHop},
+	})
+	assert.True(t, unregister)
+	assert.NotContains(t, z.nexthopCache[3], testNextHop)
+	assert.Contains(t, z.nexthopCache[1], testNextHop)
+	assert.Contains(t, z.nexthopCache[2], testNextHop)
+}
+
+// A next hop that is registered in one VRF is not registered in another VRF
+// yet, so it must not be filtered out there.
+func TestNewNexthopRegisterBodyVrfScope(t *testing.T) {
+	cache := map[uint32]nexthopStateCache{
+		1: {testNextHop: 10},
+	}
+	path1 := newNexthopVrfTestPath("10.1.0.0/24", "192.0.2.1", 1)
+	path2 := newNexthopVrfTestPath("10.2.0.0/24", "192.0.2.2", 2)
+
+	assert.Nil(t, newNexthopRegisterBody([]*table.Path{path1}, cache[nexthopVrfID(path1)]))
+	body := newNexthopRegisterBody([]*table.Path{path2}, cache[nexthopVrfID(path2)])
+	require.NotNil(t, body)
+	require.Len(t, body.Nexthops, 1)
+	assert.Equal(t, testNextHop, body.Nexthops[0].Prefix)
+}
+
+func TestAddLabelChunk(t *testing.T) {
+	newClient := func(requested bool) *zebraClient {
+		return &zebraClient{mplsLabel: mplsLabelParameter{
+			rangeSize: 100,
+			requested: requested,
+			maps:      make(map[uint64]*table.Bitmap),
+		}}
+	}
+
+	// A chunk that was not requested is not used.
+	z := newClient(false)
+	assert.Error(t, z.addLabelChunk(&zebra.GetLabelChunkBody{Start: 100, End: 199}))
+	assert.Empty(t, z.mplsLabel.maps)
+
+	// Chunks with labels that are not valid are not used.
+	for _, c := range []struct{ start, end uint32 }{
+		{200, 100},
+		{0, 99},
+		{15, 99},
+		{100, 1 << 20},
+		{0, 0xfffffffe},
+	} {
+		z := newClient(true)
+		assert.Error(t, z.addLabelChunk(&zebra.GetLabelChunkBody{Start: c.start, End: c.end}), "%d-%d", c.start, c.end)
+		assert.Empty(t, z.mplsLabel.maps)
+	}
+
+	// The requested chunk is used, and only once.
+	z = newClient(true)
+	require.NoError(t, z.addLabelChunk(&zebra.GetLabelChunkBody{Start: 16, End: 115}))
+	assert.Len(t, z.mplsLabel.maps, 1)
+	assert.Error(t, z.addLabelChunk(&zebra.GetLabelChunkBody{Start: 200, End: 299}))
+	assert.Len(t, z.mplsLabel.maps, 1)
+	label, err := z.assignMplsLabel()
+	require.NoError(t, err)
+	assert.Equal(t, uint32(16), label)
 }

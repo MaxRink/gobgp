@@ -25,6 +25,7 @@ import (
 	"slices"
 	"sort"
 
+	"github.com/osrg/gobgp/v4/internal/pkg/debuglog"
 	"github.com/osrg/gobgp/v4/pkg/config/oc"
 	"github.com/osrg/gobgp/v4/pkg/packet/bgp"
 )
@@ -109,6 +110,11 @@ type PeerInfo struct {
 	// PeerGroup is the name of the peer group this peer belongs to. Used for
 	// informational purposes.
 	PeerGroup string
+
+	// VrfID is the ID of the VRF that the peer is in, or 0 for a peer in
+	// the global table. The next hops of the paths from the peer are
+	// resolved in this VRF.
+	VrfID uint32
 
 	// localNh and addressNh are LocalAddress and Address as next hops.
 	// They are made once, so that setting them as the next hop of a path
@@ -205,20 +211,34 @@ func NewPeerInfo(g *oc.Global, p *oc.Neighbor, AS, localAS uint32, ID, localID n
 type destination struct {
 	nlri          bgp.NLRI // not mutable
 	knownPathList []*Path
-	localIdMap    *Bitmap
+	// localIdMap holds the local path IDs in use. It is nil for a
+	// destination created with mapSize 0, which never allocates IDs: the
+	// destinations of an Adj-RIB and the snapshots. Every reader has to
+	// accept nil.
+	localIdMap *Bitmap
 }
 
 func newDestination(nlri bgp.NLRI, mapSize int, known ...*Path) *destination {
 	d := &destination{
 		nlri:          nlri,
 		knownPathList: known,
-		localIdMap:    NewBitmap(mapSize),
 	}
-	// the id zero means id is not allocated yet.
 	if mapSize != 0 {
+		d.localIdMap = NewBitmap(mapSize)
+		// the id zero means id is not allocated yet.
 		d.localIdMap.Flag(0)
 	}
 	return d
+}
+
+// idMap returns localIdMap for Calculate, the only writer. A destination
+// created with mapSize 0 gets an empty Bitmap on first use, which is what
+// newDestination used to give it.
+func (dd *destination) idMap() *Bitmap {
+	if dd.localIdMap == nil {
+		dd.localIdMap = NewBitmap(0)
+	}
+	return dd.localIdMap
 }
 
 // no need to lock here as nlri is not mutable
@@ -308,25 +328,34 @@ func (dest *destination) Calculate(logger *slog.Logger, newPath *Path, selection
 	oldKnownPathList := make([]*Path, len(dest.knownPathList))
 	copy(oldKnownPathList, dest.knownPathList)
 
+	// A local path ID belongs to the path while it is in this destination.
+	// It is released when the path leaves, whatever the withdrawal came
+	// from. A path that replaces another one takes over its ID. Any other
+	// path gets a new ID, even if it still carries one from an earlier stay
+	// here: that ID may be in use by another path now.
 	var oldPath *Path
 	if newPath.IsWithdraw {
 		oldPath = dest.explicitWithdraw(logger, newPath)
-		if oldPath != nil && newPath.IsDropped() {
+		if oldPath != nil {
 			if id := oldPath.localID; id != 0 {
-				dest.localIdMap.Unflag(uint(id))
+				dest.idMap().Unflag(uint(id))
 			}
 		}
 	} else {
 		oldPath = dest.implicitWithdraw(logger, newPath)
+		if oldPath == nil && newPath.localID != 0 {
+			newPath.localID = 0
+		}
 		dest.insertSort(newPath, selectionOptions)
 	}
 
 	for _, path := range dest.knownPathList {
 		if path.localID == 0 {
-			id, err := dest.localIdMap.FindandSetZeroBit()
+			ids := dest.idMap()
+			id, err := ids.FindandSetZeroBit()
 			if err != nil {
-				dest.localIdMap.Expand()
-				id, _ = dest.localIdMap.FindandSetZeroBit()
+				ids.Expand()
+				id, _ = ids.FindandSetZeroBit()
 			}
 			path.localID = uint32(id)
 		}
@@ -349,16 +378,16 @@ func (dest *destination) Calculate(logger *slog.Logger, newPath *Path, selection
 // stopped by the same policies.
 // Returns the old path that was withdrawn.
 func (dest *destination) explicitWithdraw(logger *slog.Logger, withdraw *Path) *Path {
-	logger.Debug("Removing withdrawals",
+	debuglog.Log(logger, "Removing withdrawals",
 		slog.String("Topic", "Table"),
-		slog.String("Key", dest.GetNlri().String()))
+		slog.Any("Key", debuglog.Lazy(dest.GetNlri())))
 
 	// If we have some withdrawals and no know-paths, it means it is safe to
 	// delete these withdraws.
 	if len(dest.knownPathList) == 0 {
-		logger.Debug("Found withdrawals for path(s) that did not get installed",
+		debuglog.Log(logger, "Found withdrawals for path(s) that did not get installed",
 			slog.String("Topic", "Table"),
-			slog.String("Key", dest.GetNlri().String()))
+			slog.Any("Key", debuglog.Lazy(dest.GetNlri())))
 		return nil
 	}
 
@@ -375,10 +404,10 @@ func (dest *destination) explicitWithdraw(logger *slog.Logger, withdraw *Path) *
 	// We do not have any match for this withdraw.
 	// May be caused by bgp policy if not all paths got installed into the table.
 	if isFound == -1 {
-		logger.Debug("No matching path for withdraw found, may be path was not installed into table",
+		debuglog.Log(logger, "No matching path for withdraw found, may be path was not installed into table",
 			slog.String("Topic", "Table"),
-			slog.String("Key", dest.GetNlri().String()),
-			slog.String("Path", withdraw.String()))
+			slog.Any("Key", debuglog.Lazy(dest.GetNlri())),
+			slog.Any("Path", debuglog.Lazy(withdraw)))
 		return nil
 	} else {
 		p := dest.knownPathList[isFound]
@@ -395,7 +424,10 @@ func (dest *destination) explicitWithdraw(logger *slog.Logger, withdraw *Path) *
 func (dest *destination) implicitWithdraw(logger *slog.Logger, newPath *Path) *Path {
 	found := -1
 	for i, path := range dest.knownPathList {
-		if path.NoImplicitWithdraw() {
+		// A path that does not allow implicit withdrawal is still replaced
+		// by a copy of itself, such as the one zebra makes when the metric
+		// of the next hop changes. The copy has the same origin.
+		if path.NoImplicitWithdraw() && path.OriginInfo() != newPath.OriginInfo() {
 			continue
 		}
 		// Here we just check if source is same and not check if path
@@ -403,10 +435,10 @@ func (dest *destination) implicitWithdraw(logger *slog.Logger, newPath *Path) *P
 		// paths and when doing RouteRefresh (not EnhancedRouteRefresh)
 		// we get same paths again.
 		if newPath.EqualBySourceAndPathID(path) {
-			logger.Debug("Implicit withdrawal of old path, since we have learned new path from the same peer",
+			debuglog.Log(logger, "Implicit withdrawal of old path, since we have learned new path from the same peer",
 				slog.String("Topic", "Table"),
-				slog.String("Key", dest.GetNlri().String()),
-				slog.String("Path", path.String()))
+				slog.Any("Key", debuglog.Lazy(dest.GetNlri())),
+				slog.Any("Path", debuglog.Lazy(path)))
 
 			found = i
 			newPath.localID = path.localID
@@ -605,6 +637,31 @@ func (u *Update) GetWithdrawnPath() []*Path {
 		}
 	}
 	return l
+}
+
+// PeerView returns the paths of the destination as the peer with the given
+// id and AS sees them. known is KnownPathList without the paths that
+// rsFilter removes, in the same order. gone holds the paths of
+// OldKnownPathList that rsFilter keeps and that have no path with the same
+// local ID in known. A path replaced by a new path from the same source
+// keeps its local ID, so it is not in gone.
+func (u *Update) PeerView(id string, as uint32) (known, gone []*Path) {
+	for _, p := range u.KnownPathList {
+		if !rsFilter(id, as, p) {
+			known = append(known, p)
+		}
+	}
+	for _, p := range u.OldKnownPathList {
+		if rsFilter(id, as, p) {
+			continue
+		}
+		if !slices.ContainsFunc(known, func(k *Path) bool {
+			return k.localID == p.localID
+		}) {
+			gone = append(gone, p)
+		}
+	}
+	return known, gone
 }
 
 func (u *Update) GetChanges(id string, as uint32, peerDown, useMultiplePaths bool) (*Path, *Path, []*Path) {

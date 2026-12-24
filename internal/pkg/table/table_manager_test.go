@@ -18,7 +18,9 @@ package table
 import (
 	_ "fmt"
 	"log/slog"
+	"net"
 	"net/netip"
+	"slices"
 	"testing"
 	"time"
 
@@ -26,6 +28,7 @@ import (
 	"github.com/osrg/gobgp/v4/pkg/packet/bgp"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 var logger = slog.Default()
@@ -96,6 +99,35 @@ func TestTreatAsWithdraw(t *testing.T) {
 
 	assert.Equal(t, paths[0].IsWithdraw, true)
 	assert.Equal(t, paths[1].IsWithdraw, true)
+}
+
+// An UPDATE whose MP_REACH_NLRI or MP_UNREACH_NLRI carries only EVPN
+// routes of an unknown route type gives no paths and is not End-of-RIB.
+func TestProcessMessageEVPNUnknownRouteTypeOnly(t *testing.T) {
+	type6 := append([]byte{6, 10}, make([]byte, 10)...)
+	flags := byte(bgp.BGP_ATTR_FLAG_OPTIONAL | bgp.BGP_ATTR_FLAG_EXTENDED_LENGTH)
+	reach := byte(bgp.BGP_ATTR_TYPE_MP_REACH_NLRI)
+	unreach := byte(bgp.BGP_ATTR_TYPE_MP_UNREACH_NLRI)
+	for _, tc := range []struct {
+		name  string
+		value []byte
+	}{
+		{"MP_REACH_NLRI", append([]byte{flags, reach, 0, 9 + 12, 0x00, 0x19, 70, 4, 10, 0, 0, 1, 0}, type6...)},
+		{"MP_UNREACH_NLRI", append([]byte{flags, unreach, 0, 3 + 12, 0x00, 0x19, 70}, type6...)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			l := bgp.BGP_HEADER_LENGTH + 4 + len(tc.value)
+			b := []byte{
+				0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+				0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+				byte(l >> 8), byte(l), bgp.BGP_MSG_UPDATE,
+				0, 0, byte(len(tc.value) >> 8), byte(len(tc.value)),
+			}
+			msg, err := bgp.ParseBGPMessage(append(b, tc.value...))
+			assert.NoError(t, err)
+			assert.Empty(t, ProcessMessage(msg, peerR2(), time.Now(), false))
+		})
+	}
 }
 
 func TestTableManagerIgnoresUnmatchedWithdrawal(t *testing.T) {
@@ -2443,6 +2475,36 @@ func addVrf(t *testing.T, tm *TableManager, peerInfo *PeerInfo, vrfName, rdStr s
 	return vrf
 }
 
+func TestCanImportToVrfIgnoresTransitivity(t *testing.T) {
+	// The whole community, the type included, is compared with the import
+	// route targets. The T bit is not checked separately.
+	peerInfo := createPeerInfo(64511, "127.0.0.11")
+	transitive := bgp.NewTwoOctetAsSpecificExtended(bgp.EC_SUBTYPE_ROUTE_TARGET, 65001, 100, true)
+	nonTransitive := bgp.NewTwoOctetAsSpecificExtended(bgp.EC_SUBTYPE_ROUTE_TARGET, 65001, 100, false)
+
+	newVrf := func(rt bgp.ExtendedCommunityInterface) *Vrf {
+		rtMap, err := newRouteTargetMap([]bgp.ExtendedCommunityInterface{rt})
+		require.NoError(t, err)
+		return &Vrf{Name: "vrf", ImportRt: rtMap}
+	}
+	newPath := func(rt bgp.ExtendedCommunityInterface) *Path {
+		rd, err := bgp.ParseRouteDistinguisher("111:100")
+		require.NoError(t, err)
+		nlri, err := bgp.NewLabeledVPNIPAddrPrefix(netip.MustParsePrefix("10.20.30.0/24"), *bgp.NewMPLSLabelStack(), rd)
+		require.NoError(t, err)
+		attrs := []bgp.PathAttributeInterface{
+			bgp.NewPathAttributeOrigin(0),
+			bgp.NewPathAttributeExtendedCommunities([]bgp.ExtendedCommunityInterface{rt}),
+		}
+		return NewPath(bgp.RF_IPv4_VPN, peerInfo, bgp.PathNLRI{NLRI: nlri}, false, attrs, time.Now(), false)
+	}
+
+	assert.True(t, CanImportToVrf(newVrf(transitive), newPath(transitive)))
+	assert.True(t, CanImportToVrf(newVrf(nonTransitive), newPath(nonTransitive)))
+	assert.False(t, CanImportToVrf(newVrf(transitive), newPath(nonTransitive)))
+	assert.False(t, CanImportToVrf(newVrf(nonTransitive), newPath(transitive)))
+}
+
 func TestVRF(t *testing.T) {
 	tm := NewTableManager(logger, []bgp.Family{bgp.RF_IPv6_VPN, bgp.RF_IPv4_VPN, bgp.RF_RTC_UC}, oc.RouteSelectionOptionsConfig{}, oc.UseMultiplePathsConfig{})
 	peerInfo := createPeerInfo(64511, "127.0.0.11")
@@ -2489,78 +2551,81 @@ func TestVRF(t *testing.T) {
 	}
 }
 
-func TestTableVPNPathIndexPathCount(t *testing.T) {
-	rt, err := bgp.ParseRouteTarget("100:100")
-	assert.NoError(t, err)
-
-	pi1 := &PeerInfo{Address: netip.AddrFrom4([4]byte{1, 1, 1, 1}), ID: netip.AddrFrom4([4]byte{1, 1, 1, 1})}
-	pi2 := &PeerInfo{Address: netip.AddrFrom4([4]byte{2, 2, 2, 2}), ID: netip.AddrFrom4([4]byte{2, 2, 2, 2})}
+// The Route Target index finds a destination while any of its paths has the
+// Route Target, and returns all paths of the destination. It does not matter
+// which path is the best path, or whether a path has a path ID.
+func TestTableVPNRTIndex(t *testing.T) {
 	rf := bgp.RF_IPv4_VPN
-	extComm := []bgp.PathAttributeInterface{
-		bgp.NewPathAttributeExtendedCommunities([]bgp.ExtendedCommunityInterface{rt}),
+	fs := []bgp.Family{rf}
+	rd, err := bgp.ParseRouteDistinguisher("65001:1")
+	require.NoError(t, err)
+	parseRT := func(s string) bgp.ExtendedCommunityInterface {
+		rt, err := bgp.ParseRouteTarget(s)
+		require.NoError(t, err)
+		return rt
+	}
+	rt1, rt2, rt3, rt4 := parseRT("100:1"), parseRT("100:2"), parseRT("100:3"), parseRT("100:4")
+	newVPNPath := func(prefix, addr string, pathID, localPref uint32, rts ...bgp.ExtendedCommunityInterface) *Path {
+		nlri, err := bgp.NewLabeledVPNIPAddrPrefix(netip.MustParsePrefix(prefix), *bgp.NewMPLSLabelStack(), rd)
+		require.NoError(t, err)
+		a := netip.MustParseAddr(addr)
+		attrs := []bgp.PathAttributeInterface{
+			bgp.NewPathAttributeLocalPref(localPref),
+			bgp.NewPathAttributeExtendedCommunities(rts),
+		}
+		return NewPath(rf, &PeerInfo{Address: a, ID: a}, bgp.PathNLRI{NLRI: nlri, ID: pathID}, false, attrs, time.Now(), false)
 	}
 
-	rdVPN, err := bgp.ParseRouteDistinguisher("100:1")
-	assert.NoError(t, err)
-	labels := bgp.NewMPLSLabelStack()
-	ipPrefix := netip.MustParsePrefix("10.10.10.10/32")
+	t.Run("one destination", func(t *testing.T) {
+		m := NewTableManager(logger, fs, oc.RouteSelectionOptionsConfig{}, oc.UseMultiplePathsConfig{})
+		get := func(rt bgp.ExtendedCommunityInterface) [][]*Path {
+			return m.GetPathListByRT(GLOBAL_RIB_NAME, 0, rt, fs)
+		}
+		pa := newVPNPath("10.0.1.0/24", "10.0.0.1", 0, 200, rt1)
+		pb := newVPNPath("10.0.1.0/24", "10.0.0.2", 0, 100, rt2)
+		pc := newVPNPath("10.0.1.0/24", "10.0.0.3", 7, 50, rt2, rt3)
 
-	newVPNPath := func(t *testing.T, pi *PeerInfo, pathID uint32) *Path {
-		t.Helper()
-		nlri, err := bgp.NewLabeledVPNIPAddrPrefix(ipPrefix, *labels, rdVPN)
-		assert.NoError(t, err)
-		return NewPath(rf, pi, bgp.PathNLRI{NLRI: nlri, ID: pathID}, false, extComm, time.Now(), false)
-	}
+		m.Update(pa)
+		assert.Equal(t, [][]*Path{{pa}}, get(rt1))
+		assert.Empty(t, get(rt2))
 
-	// Without add-path two peers advertise the same NLRI -- only the best must be
-	// in vpnIdx, not both
-	t.Run("no-add-path: only best path stored per NLRI", func(t *testing.T) {
-		globalRib := NewTableManager(logger, []bgp.Family{bgp.RF_IPv4_VPN, bgp.RF_RTC_UC}, oc.RouteSelectionOptionsConfig{}, oc.UseMultiplePathsConfig{})
+		// pb is not the best path and has no path ID.
+		m.Update(pb)
+		assert.Equal(t, [][]*Path{{pa, pb}}, get(rt1))
+		assert.Equal(t, [][]*Path{{pa, pb}}, get(rt2))
 
-		path1 := newVPNPath(t, pi1, 0) // pi1 is best: lower router-id
-		path2 := newVPNPath(t, pi2, 0)
-		globalRib.Update(path1)
-		globalRib.Update(path2)
-		assert.Equal(t, 1, len(globalRib.GetPathsByRT(rt, []bgp.Family{bgp.RF_IPv4_VPN})),
-			"vpnIdx must hold only the best path, not one per peer")
+		m.Update(pc)
+		assert.Equal(t, [][]*Path{{pa, pb, pc}}, get(rt2))
+		assert.Equal(t, [][]*Path{{pa, pb, pc}}, get(rt3))
 
-		// Non-best (path2) withdrawn: best unchanged, vpnIdx unchanged.
-		globalRib.Update(path2.Clone(true))
-		assert.Equal(t, 1, len(globalRib.GetPathsByRT(rt, []bgp.Family{bgp.RF_IPv4_VPN})),
-			"vpnIdx must hold only the best path, not one per peer")
+		// No path has rt1 any more.
+		m.Update(pa.Clone(true))
+		assert.Empty(t, get(rt1))
+		assert.Equal(t, [][]*Path{{pb, pc}}, get(rt2))
 
-		// Best (path1) withdrawn: path2 already gone, vpnIdx empty.
-		globalRib.Update(path1.Clone(true))
-		assert.Equal(t, 0, len(globalRib.GetPathsByRT(rt, []bgp.Family{bgp.RF_IPv4_VPN})),
-			"vpnIdx must be empty")
+		// pb is replaced by a path with rt4. pc still has rt2.
+		pb2 := newVPNPath("10.0.1.0/24", "10.0.0.2", 0, 100, rt4)
+		m.Update(pb2)
+		assert.Equal(t, [][]*Path{{pb2, pc}}, get(rt2))
+		assert.Equal(t, [][]*Path{{pb2, pc}}, get(rt4))
+
+		m.Update(pb2.Clone(true))
+		m.Update(pc.Clone(true))
+		for _, rt := range []bgp.ExtendedCommunityInterface{rt1, rt2, rt3, rt4} {
+			assert.Empty(t, get(rt))
+		}
+		tbl, ok := m.GetTable(rf)
+		require.True(t, ok)
+		assert.Empty(t, tbl.vpnIdx.rts)
 	})
 
-	// With add-path each path-ID is a distinct path and all must be in vpnIdx
-	// so that RTC redistribution delivers every path to subscribing peers.
-	t.Run("add-path: all path-IDs stored per NLRI", func(t *testing.T) {
-		globalRib := NewTableManager(logger, []bgp.Family{bgp.RF_IPv4_VPN, bgp.RF_RTC_UC}, oc.RouteSelectionOptionsConfig{}, oc.UseMultiplePathsConfig{})
-
-		path1 := newVPNPath(t, pi1, 1)
-		path2 := newVPNPath(t, pi1, 2)
-		path3 := newVPNPath(t, pi1, 1)
-		globalRib.Update(path1)
-		globalRib.Update(path2)
-		assert.Equal(t, 2, len(globalRib.GetPathsByRT(rt, []bgp.Family{bgp.RF_IPv4_VPN})),
-			"vpnIdx must hold all add-path entries")
-
-		// Withdraw one path-ID: only that one is removed.
-		globalRib.Update(path2.Clone(true))
-		assert.Equal(t, 1, len(globalRib.GetPathsByRT(rt, []bgp.Family{bgp.RF_IPv4_VPN})),
-			"vpnIdx must hold only the best path, not one per peer")
-
-		// Add a new path with the same path-ID: no-op
-		globalRib.Update(path3)
-		assert.Equal(t, 1, len(globalRib.GetPathsByRT(rt, []bgp.Family{bgp.RF_IPv4_VPN})),
-			"vpnIdx must hold only the best path, not one per peer")
-
-		globalRib.Update(path1.Clone(true))
-		assert.Equal(t, 0, len(globalRib.GetPathsByRT(rt, []bgp.Family{bgp.RF_IPv4_VPN})),
-			"vpnIdx must be empty")
+	t.Run("one list for each destination", func(t *testing.T) {
+		m := NewTableManager(logger, fs, oc.RouteSelectionOptionsConfig{}, oc.UseMultiplePathsConfig{})
+		p1 := newVPNPath("10.0.1.0/24", "10.0.0.1", 0, 100, rt1)
+		p2 := newVPNPath("10.0.2.0/24", "10.0.0.1", 0, 100, rt1)
+		m.Update(p1)
+		m.Update(p2)
+		assert.ElementsMatch(t, [][]*Path{{p1}, {p2}}, m.GetPathListByRT(GLOBAL_RIB_NAME, 0, rt1, fs))
 	})
 }
 
@@ -2698,4 +2763,196 @@ func TestTableManagerSelectionOptionsAreNotShared(t *testing.T) {
 		oc.RouteSelectionOptionsConfig{}, oc.UseMultiplePathsConfig{Enabled: true})
 	assert.True(t, multipath.UseMultiplePathsEnabled())
 	assert.False(t, byAge.UseMultiplePathsEnabled())
+}
+
+func TestProcessMessageExternalPeerAttrsDiscarded(t *testing.T) {
+	n1, _ := bgp.NewIPAddrPrefix(netip.MustParsePrefix("10.0.0.0/24"))
+	n2, _ := bgp.NewIPAddrPrefix(netip.MustParsePrefix("10.0.1.0/24"))
+	nexthop, _ := bgp.NewPathAttributeNextHop(netip.MustParseAddr("192.0.2.1"))
+	originatorID, _ := bgp.NewPathAttributeOriginatorId(netip.MustParseAddr("192.0.2.2"))
+	clusterList, _ := bgp.NewPathAttributeClusterList([]netip.Addr{netip.MustParseAddr("192.0.2.3")})
+	msg := bgp.NewBGPUpdateMessage(nil, []bgp.PathAttributeInterface{
+		bgp.NewPathAttributeOrigin(bgp.BGP_ORIGIN_ATTR_TYPE_IGP),
+		bgp.NewPathAttributeAsPath([]bgp.AsPathParamInterface{
+			bgp.NewAs4PathParam(bgp.BGP_ASPATH_ATTR_TYPE_SEQ, []uint32{65001}),
+		}),
+		nexthop,
+		bgp.NewPathAttributeLocalPref(200),
+		originatorID,
+		clusterList,
+	}, []bgp.PathNLRI{{NLRI: n1}, {NLRI: n2}})
+
+	types := []bgp.BGPAttrType{bgp.BGP_ATTR_TYPE_LOCAL_PREF, bgp.BGP_ATTR_TYPE_ORIGINATOR_ID, bgp.BGP_ATTR_TYPE_CLUSTER_LIST}
+	for _, tc := range []struct {
+		name string
+		info *PeerInfo
+		// kept lists the attributes of types that are not discarded.
+		kept []bgp.BGPAttrType
+	}{
+		{name: "external", info: &PeerInfo{PeerType: oc.PEER_TYPE_EXTERNAL, AS: 65001, LocalAS: 65000}},
+		// A peer in a Member-AS of our confederation has PeerType
+		// external, but RFC 4271 5.1.5 exempts a confederation from
+		// ignoring LOCAL_PREF from an external peer. ORIGINATOR_ID and
+		// CLUSTER_LIST are discarded as from any external peer.
+		{name: "confederation", info: &PeerInfo{PeerType: oc.PEER_TYPE_EXTERNAL, AS: 65001, LocalAS: 65000, Confederation: true}, kept: []bgp.BGPAttrType{bgp.BGP_ATTR_TYPE_LOCAL_PREF}},
+		{name: "internal", info: &PeerInfo{PeerType: oc.PEER_TYPE_INTERNAL, AS: 65000, LocalAS: 65000}, kept: types},
+		{name: "route server client", info: &PeerInfo{PeerType: oc.PEER_TYPE_EXTERNAL, AS: 65001, LocalAS: 65000, RouteServerClient: true}, kept: types},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			paths := ProcessMessage(msg, tc.info, time.Now(), false)
+			assert.Len(t, paths, 2)
+			for _, p := range paths {
+				for _, typ := range types {
+					assert.Equal(t, slices.Contains(tc.kept, typ), p.getPathAttr(typ) != nil, "%s %s", p.GetPrefix(), typ)
+				}
+			}
+			// The paths share the attributes, so the hash shared by them
+			// has to be the one of what is left.
+			want := paths[0].GetHash()
+			paths[0].updateHash()
+			assert.Equal(t, want, paths[0].GetHash())
+			assert.Equal(t, want, paths[1].GetHash())
+		})
+	}
+}
+
+func TestProcessMessageExternalPeerOriginValidationStateDiscarded(t *testing.T) {
+	n1, _ := bgp.NewIPAddrPrefix(netip.MustParsePrefix("10.0.0.0/24"))
+	n2, _ := bgp.NewIPAddrPrefix(netip.MustParsePrefix("10.0.1.0/24"))
+	nexthop, _ := bgp.NewPathAttributeNextHop(netip.MustParseAddr("192.0.2.1"))
+	valid := bgp.NewValidationExtended(bgp.VALIDATION_STATE_VALID)
+	rt := bgp.NewTwoOctetAsSpecificExtended(bgp.EC_SUBTYPE_ROUTE_TARGET, 65001, 100, true)
+	external := &PeerInfo{PeerType: oc.PEER_TYPE_EXTERNAL, AS: 65001, LocalAS: 65000}
+
+	for _, tc := range []struct {
+		name string
+		info *PeerInfo
+		exts []bgp.ExtendedCommunityInterface
+		want []bgp.ExtendedCommunityInterface
+	}{
+		{name: "external", info: external, exts: []bgp.ExtendedCommunityInterface{valid, rt}, want: []bgp.ExtendedCommunityInterface{rt}},
+		{name: "external only state", info: external, exts: []bgp.ExtendedCommunityInterface{valid}},
+		{name: "internal", info: &PeerInfo{PeerType: oc.PEER_TYPE_INTERNAL, AS: 65000, LocalAS: 65000}, exts: []bgp.ExtendedCommunityInterface{valid, rt}, want: []bgp.ExtendedCommunityInterface{valid, rt}},
+		{name: "route server client", info: &PeerInfo{PeerType: oc.PEER_TYPE_EXTERNAL, AS: 65001, LocalAS: 65000, RouteServerClient: true}, exts: []bgp.ExtendedCommunityInterface{valid, rt}, want: []bgp.ExtendedCommunityInterface{valid, rt}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			received := bgp.NewPathAttributeExtendedCommunities(tc.exts)
+			msg := bgp.NewBGPUpdateMessage(nil, []bgp.PathAttributeInterface{
+				bgp.NewPathAttributeOrigin(bgp.BGP_ORIGIN_ATTR_TYPE_IGP),
+				bgp.NewPathAttributeAsPath([]bgp.AsPathParamInterface{
+					bgp.NewAs4PathParam(bgp.BGP_ASPATH_ATTR_TYPE_SEQ, []uint32{65001}),
+				}),
+				nexthop,
+				received,
+			}, []bgp.PathNLRI{{NLRI: n1}, {NLRI: n2}})
+
+			paths := ProcessMessage(msg, tc.info, time.Now(), false)
+			assert.Len(t, paths, 2)
+			for _, p := range paths {
+				assert.Equal(t, tc.want, p.GetExtCommunities(), "%s", p.GetPrefix())
+				assert.Equal(t, tc.want != nil, p.getPathAttr(bgp.BGP_ATTR_TYPE_EXTENDED_COMMUNITIES) != nil, "%s", p.GetPrefix())
+			}
+			// The received attribute is not changed.
+			assert.Equal(t, tc.exts, received.Value)
+			// The paths share the attributes, so the hash shared by them
+			// has to be the one of what is left.
+			want := paths[0].GetHash()
+			paths[0].updateHash()
+			assert.Equal(t, want, paths[0].GetHash())
+			assert.Equal(t, want, paths[1].GetHash())
+		})
+	}
+}
+
+// RFC 7432 15.2: a MAC address configured as static is advertised with the
+// sticky flag and is not subject to MAC moves. A route for the same MAC from
+// another Ethernet segment with a higher sequence number withdraws a local
+// route without the flag, but not a local route with it.
+func TestHandleMacMobilityKeepsStickyLocalPath(t *testing.T) {
+	rt := bgp.NewTwoOctetAsSpecificExtended(bgp.EC_SUBTYPE_ROUTE_TARGET, 65000, 1, true)
+	mac := "00:11:22:33:44:55"
+	newMacPath := func(source *PeerInfo, rdAdmin uint16, esiByte byte, seq uint32, sticky bool) *Path {
+		esi := bgp.EthernetSegmentIdentifier{Type: bgp.ESI_ARBITRARY, Value: []byte{esiByte, esiByte, esiByte, esiByte, esiByte, esiByte, esiByte, esiByte, esiByte}}
+		nlri, err := bgp.NewEVPNMacIPAdvertisementRoute(bgp.NewRouteDistinguisherTwoOctetAS(rdAdmin, 1), esi, 0, mac, netip.Addr{}, []uint32{100})
+		assert.NoError(t, err)
+		mp, err := bgp.NewPathAttributeMpReachNLRI(bgp.RF_EVPN, []bgp.PathNLRI{{NLRI: nlri}}, netip.MustParseAddr("10.0.0.1"))
+		assert.NoError(t, err)
+		attrs := []bgp.PathAttributeInterface{
+			bgp.NewPathAttributeOrigin(0),
+			mp,
+			bgp.NewPathAttributeExtendedCommunities([]bgp.ExtendedCommunityInterface{rt, bgp.NewMacMobilityExtended(seq, sticky)}),
+		}
+		return NewPath(bgp.RF_EVPN, source, bgp.PathNLRI{NLRI: nlri}, false, attrs, time.Now(), false)
+	}
+	remote := &PeerInfo{AS: 65000, LocalAS: 65000, ID: netip.MustParseAddr("10.0.0.2"), Address: netip.MustParseAddr("10.0.0.2")}
+
+	for _, tc := range []struct {
+		name         string
+		localSticky  bool
+		remoteSticky bool
+		withdrawn    bool
+	}{
+		{name: "local", withdrawn: true},
+		{name: "sticky local", localSticky: true},
+		{name: "sticky local, sticky remote", localSticky: true, remoteSticky: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			manager := NewTableManager(logger, []bgp.Family{bgp.RF_EVPN}, oc.RouteSelectionOptionsConfig{}, oc.UseMultiplePathsConfig{})
+			local := newMacPath(nil, 1, 1, 0, tc.localSticky)
+			manager.Update(local)
+
+			moved := newMacPath(remote, 2, 2, 1, tc.remoteSticky)
+			withdrawals := manager.handleMacMobility(moved)
+			manager.Update(moved)
+
+			if tc.withdrawn {
+				if assert.Len(t, withdrawals, 1) {
+					assert.True(t, withdrawals[0].IsWithdraw)
+					assert.Equal(t, local.GetNlri().String(), withdrawals[0].GetNlri().String())
+				}
+			} else {
+				assert.Empty(t, withdrawals)
+			}
+			hw, _ := net.ParseMAC(mac)
+			kept := slices.ContainsFunc(manager.GetPathListWithMac(GLOBAL_RIB_NAME, 0, []bgp.Family{bgp.RF_EVPN}, rt, hw), (*Path).IsLocal)
+			assert.Equal(t, !tc.withdrawn, kept, "the local path is in the table")
+		})
+	}
+}
+
+func TestGetPathListByDestination(t *testing.T) {
+	tm := NewTableManager(logger, []bgp.Family{bgp.RF_IPv4_UC}, oc.RouteSelectionOptionsConfig{}, oc.UseMultiplePathsConfig{})
+	peer1 := &PeerInfo{AS: 65001, Address: netip.MustParseAddr("1.1.1.1")}
+	peer2 := &PeerInfo{AS: 65002, Address: netip.MustParseAddr("2.2.2.2")}
+	newPath := func(prefix string, src *PeerInfo, med uint32) *Path {
+		nlri, _ := bgp.NewIPAddrPrefix(netip.MustParsePrefix(prefix))
+		attrs := []bgp.PathAttributeInterface{
+			bgp.NewPathAttributeOrigin(0),
+			bgp.NewPathAttributeMultiExitDisc(med),
+		}
+		return NewPath(bgp.RF_IPv4_UC, src, bgp.PathNLRI{NLRI: nlri}, false, attrs, time.Now(), false)
+	}
+
+	// 10.0.0.0/24 has two paths. The path with the lower MED is the best.
+	a1 := newPath("10.0.0.0/24", peer1, 20)
+	a2 := newPath("10.0.0.0/24", peer2, 10)
+	// 10.0.1.0/24 has only a path from peer1.
+	b1 := newPath("10.0.1.0/24", peer1, 10)
+	for _, p := range []*Path{a1, a2, b1} {
+		tm.Update(p)
+	}
+	families := []bgp.Family{bgp.RF_IPv4_UC}
+
+	lists := tm.GetPathListByDestination(GLOBAL_RIB_NAME, 0, families)
+	assert.ElementsMatch(t, [][]*Path{{a2, a1}, {b1}}, lists)
+	var flat []*Path
+	for _, l := range lists {
+		flat = append(flat, l...)
+	}
+	assert.ElementsMatch(t, tm.GetPathList(GLOBAL_RIB_NAME, 0, families), flat)
+
+	// For peer1, its own paths are removed and the destination that has
+	// no other path is skipped.
+	lists = tm.GetPathListByDestination(peer1.Address.String(), 0, families)
+	assert.Equal(t, [][]*Path{{a2}}, lists)
 }

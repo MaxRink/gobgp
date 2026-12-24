@@ -25,6 +25,7 @@ import (
 	"net"
 	"net/netip"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -300,6 +301,44 @@ func TestFSMHandlerOpenconfirm_HoldTimerExpired(t *testing.T) {
 	assert.Equal(uint8(bgp.BGP_ERROR_HOLD_TIMER_EXPIRED), sent.Body.(*bgp.BGPNotification).ErrorCode)
 }
 
+// RFC 4271 8.2.2: in OpenConfirm, a NOTIFICATION (Event 24 or 25) gets no
+// answer. The reason carries the received NOTIFICATION.
+func TestFSMHandlerOpenconfirm_NotificationReceived(t *testing.T) {
+	tests := []struct {
+		name    string
+		code    uint8
+		subcode uint8
+	}{
+		{"version error", bgp.BGP_ERROR_OPEN_MESSAGE_ERROR, bgp.BGP_ERROR_SUB_UNSUPPORTED_VERSION_NUMBER},
+		{"cease", bgp.BGP_ERROR_CEASE, bgp.BGP_ERROR_SUB_ADMINISTRATIVE_SHUTDOWN},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			m := NewMockConnection()
+			p, h := makePeerAndHandler(m)
+			t.Cleanup(func() { cleanPeerAndHandler(p, h) })
+
+			p.fsm.lock.Lock()
+			conf := p.fsm.pConf.ReadCopy()
+			conf.Timers.State.KeepaliveInterval = 30
+			conf.Timers.State.NegotiatedHoldTime = 90
+			p.fsm.pConf.Update(&conf)
+			p.fsm.lock.Unlock()
+
+			// net.Pipe writes block until the message is read.
+			go m.PushBgpMessage(bgp.NewBGPNotificationMessage(tt.code, tt.subcode, nil))
+
+			state, reason := h.openconfirm(t.Context())
+			require.Equal(t, bgp.BGP_FSM_IDLE, state)
+			require.Equal(t, fsmNotificationRecv, reason.Type)
+			require.Equal(t, tt.code, reason.BGPNotification.ErrorCode)
+			require.Equal(t, tt.subcode, reason.BGPNotification.ErrorSubcode)
+			require.Never(t, func() bool { return len(m.GetSentMessages()) > 0 },
+				100*time.Millisecond, 10*time.Millisecond)
+		})
+	}
+}
+
 func TestFSMHandlerEstablish_HoldTimerExpired(t *testing.T) {
 	assert := assert.New(t)
 
@@ -352,9 +391,12 @@ func TestFSMHandlerEstablish_HoldTimerExpired_GR_Enabled(t *testing.T) {
 	p.fsm.pConf.Update(&conf)
 	p.fsm.lock.Unlock()
 
+	// The server decides whether the session ends gracefully. The FSM
+	// reports the real reason.
 	state, reason := h.established(t.Context())
 	assert.Equal(bgp.BGP_FSM_IDLE, state)
-	assert.Equal(fsmGracefulRestart, reason.Type)
+	assert.Equal(fsmHoldTimerExpired, reason.Type)
+	assert.Equal(uint8(bgp.BGP_ERROR_HOLD_TIMER_EXPIRED), reason.BGPNotification.ErrorCode)
 
 	<-m.bufReady.C
 
@@ -364,6 +406,117 @@ func TestFSMHandlerEstablish_HoldTimerExpired_GR_Enabled(t *testing.T) {
 	sent, _ := bgp.ParseBGPMessage(lastMsg)
 	assert.Equal(uint8(bgp.BGP_MSG_NOTIFICATION), sent.Header.Type)
 	assert.Equal(uint8(bgp.BGP_ERROR_HOLD_TIMER_EXPIRED), sent.Body.(*bgp.BGPNotification).ErrorCode)
+}
+
+// writeFailConn is a connection on which every write fails.
+type writeFailConn struct {
+	*MockConnection
+}
+
+func (c writeFailConn) Write([]byte) (int, error) {
+	return 0, errors.New("write failed")
+}
+
+// When the hold timer expires and the NOTIFICATION cannot be sent, the
+// session ends with a write failure, which the server handles as a graceful
+// restart.
+func TestFSMHandlerEstablish_HoldTimerExpired_GR_Enabled_WriteFailed(t *testing.T) {
+	m := writeFailConn{NewMockConnection()}
+	p, h := makePeerAndHandler(m)
+	t.Cleanup(func() { cleanPeerAndHandler(p, h) })
+
+	p.fsm.lock.Lock()
+	conf := p.fsm.pConf.ReadCopy()
+	// The hold timer expires before the first KEEPALIVE is sent.
+	conf.Timers.State.KeepaliveInterval = 3
+	conf.Timers.State.NegotiatedHoldTime = 2
+	conf.GracefulRestart.State.Enabled = true
+	p.fsm.pConf.Update(&conf)
+	p.fsm.lock.Unlock()
+
+	state, reason := h.established(t.Context())
+	assert.Equal(t, bgp.BGP_FSM_IDLE, state)
+	assert.Equal(t, fsmWriteFailed, reason.Type)
+}
+
+// While the server processes a message from the peer, the recv goroutine
+// does not read the next messages. The hold timer does not end the session
+// then. It expires after the server is done, if nothing else comes.
+func TestFSMHandlerEstablished_HoldTimerWhileProcessing(t *testing.T) {
+	m := NewMockConnection()
+	p, h := makePeerAndHandler(m)
+	t.Cleanup(func() { cleanPeerAndHandler(p, h) })
+
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	var once sync.Once
+	h.callback = func(*fsmMsg) {
+		once.Do(func() {
+			close(entered)
+			<-release
+		})
+	}
+
+	p.fsm.lock.Lock()
+	conf := p.fsm.pConf.ReadCopy()
+	conf.Timers.State.KeepaliveInterval = 3
+	conf.Timers.State.NegotiatedHoldTime = 1
+	p.fsm.pConf.Update(&conf)
+	p.fsm.lock.Unlock()
+
+	type result struct {
+		state  bgp.FSMState
+		reason *fsmStateReason
+	}
+	ch := make(chan result, 1)
+	go func() {
+		state, reason := h.established(t.Context())
+		ch <- result{state, reason}
+	}()
+	go m.PushBgpMessage(bgp.NewEndOfRib(bgp.RF_IPv4_UC))
+
+	select {
+	case <-entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the UPDATE was not passed to the server")
+	}
+	// The hold timer expires twice while the server processes the UPDATE.
+	// No NOTIFICATION is sent. established() itself cannot return before
+	// the recv goroutine does, so the NOTIFICATION is what shows it.
+	notificationSent := func() bool {
+		for _, b := range m.GetSentMessages() {
+			msg, err := bgp.ParseBGPMessage(b)
+			if err == nil && msg.Header.Type == bgp.BGP_MSG_NOTIFICATION {
+				return true
+			}
+		}
+		return false
+	}
+	require.Never(t, notificationSent, 2500*time.Millisecond, 50*time.Millisecond)
+
+	close(release)
+	select {
+	case r := <-ch:
+		assert.Equal(t, bgp.BGP_FSM_IDLE, r.state)
+		assert.Equal(t, fsmHoldTimerExpired, r.reason.Type)
+	case <-time.After(5 * time.Second):
+		t.Fatal("the hold timer did not expire after the server was done")
+	}
+	assert.True(t, notificationSent())
+}
+
+// A received Hard Reset is reported as fsmHardReset even when the "N" bit
+// was not exchanged.
+func TestFSMHandlerEstablish_HardResetReceived(t *testing.T) {
+	m := NewMockConnection()
+	p, h := makePeerAndHandler(m)
+	t.Cleanup(func() { cleanPeerAndHandler(p, h) })
+
+	go m.PushBgpMessage(bgp.NewBGPNotificationMessage(bgp.BGP_ERROR_CEASE, bgp.BGP_ERROR_SUB_HARD_RESET, nil))
+
+	state, reason := h.established(t.Context())
+	assert.Equal(t, bgp.BGP_FSM_IDLE, state)
+	assert.Equal(t, fsmHardReset, reason.Type)
 }
 
 func TestFSMHandlerOpenconfirm_HoldtimeZero(t *testing.T) {
@@ -1715,6 +1868,84 @@ func TestSendMessageloop_CoalesceMultipleAttributeGroups(t *testing.T) {
 	t.Logf("coalesced %d paths (%d groups) into %d UPDATEs", total, numGroups, updates)
 }
 
+// TestSendMessageloop_WithdrawsTooLongUpdate checks that a path whose
+// UPDATE does not fit in 4096 octets is withdrawn from a peer without the
+// Extended Message Capability instead of being dropped (RFC 8654 Section 4).
+func TestSendMessageloop_WithdrawsTooLongUpdate(t *testing.T) {
+	communities := make([]uint32, 1100) // 4400 bytes, over 4096
+	for i := range communities {
+		communities[i] = uint32(i)
+	}
+	for _, tt := range []struct {
+		name   string
+		family bgp.Family
+		prefix string
+		nh     string
+	}{
+		{"IPv4", bgp.RF_IPv4_UC, "10.1.0.0/24", "192.0.2.1"},
+		{"IPv6", bgp.RF_IPv6_UC, "2001:db8:1::/64", "2001:db8::1"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			m := NewMockConnection()
+			_, h := makePeerAndHandler(m)
+			t.Cleanup(func() { h.outgoing.Close(); m.Close() })
+
+			ctx, cancel := context.WithCancel(context.Background())
+			stateReasonCh := make(chan fsmStateReason, 3)
+			wg := &sync.WaitGroup{}
+			wg.Add(1)
+
+			go h.sendMessageloop(ctx, m, stateReasonCh, wg)
+
+			nlri, err := bgp.NewIPAddrPrefix(netip.MustParsePrefix(tt.prefix))
+			require.NoError(t, err)
+			attrs := []bgp.PathAttributeInterface{
+				bgp.NewPathAttributeOrigin(0),
+				bgp.NewPathAttributeAsPath([]bgp.AsPathParamInterface{bgp.NewAs4PathParam(2, []uint32{65001})}),
+				bgp.NewPathAttributeCommunities(communities),
+			}
+			if tt.family == bgp.RF_IPv4_UC {
+				nh, err := bgp.NewPathAttributeNextHop(netip.MustParseAddr(tt.nh))
+				require.NoError(t, err)
+				attrs = append(attrs, nh)
+			} else {
+				mp, err := bgp.NewPathAttributeMpReachNLRI(tt.family, []bgp.PathNLRI{{NLRI: nlri}}, netip.MustParseAddr(tt.nh))
+				require.NoError(t, err)
+				attrs = append(attrs, mp)
+			}
+			path := table.NewPath(tt.family, nil, bgp.PathNLRI{NLRI: nlri}, false, attrs, time.Now(), false)
+			h.outgoing.In() <- &fsmOutgoingMsg{Paths: []*table.Path{path}}
+
+			select {
+			case <-m.bufReady.C:
+			case <-time.After(2 * time.Second):
+				t.Fatal("timed out waiting for the withdrawal")
+			}
+
+			cancel()
+			wg.Wait()
+
+			msgs := parseBGPUpdates(t, m.GetSentMessages())
+			require.Len(t, msgs, 1)
+			require.Equal(t, uint8(bgp.BGP_MSG_UPDATE), msgs[0].Header.Type)
+			u := msgs[0].Body.(*bgp.BGPUpdate)
+			assert.Empty(t, u.NLRI, "the route must not be announced")
+			if tt.family == bgp.RF_IPv4_UC {
+				assert.Empty(t, u.PathAttributes)
+				require.Len(t, u.WithdrawnRoutes, 1)
+				assert.Equal(t, tt.prefix, u.WithdrawnRoutes[0].NLRI.String())
+			} else {
+				assert.Empty(t, u.WithdrawnRoutes)
+				require.Len(t, u.PathAttributes, 1)
+				unreach, ok := u.PathAttributes[0].(*bgp.PathAttributeMpUnreachNLRI)
+				require.True(t, ok, "expected MP_UNREACH_NLRI, got %T", u.PathAttributes[0])
+				require.Len(t, unreach.Value, 1)
+				assert.Equal(t, tt.prefix, unreach.Value[0].NLRI.String())
+			}
+		})
+	}
+}
+
 // TestSendMessageloop_KillSignal verifies that a non-path message causes
 // sendMessageloop to exit promptly. This test checks timely termination,
 // not preservation or forwarding of the non-path payload.
@@ -1857,7 +2088,7 @@ func recvUpdate(t *testing.T, raw []byte) (*fsmMsg, *bgp.BGPMessage) {
 	t.Cleanup(cancel)
 	wg := &sync.WaitGroup{}
 	wg.Add(1)
-	go h.recvMessageloop(ctx, m.Conn, make(chan struct{}, 2), make(chan fsmStateReason, 3), wg)
+	go h.recvMessageloop(ctx, m.Conn, make(chan struct{}, 2), make(chan fsmStateReason, 3), &atomic.Bool{}, wg)
 	go m.remote.Write(raw)
 
 	select {
@@ -1990,12 +2221,12 @@ func TestNextIdleHoldTime(t *testing.T) {
 		{"bad peer AS doubles", 16, newfsmStateReason(fsmBadPeerAS, nil, nil), 32, 32},
 		{"doubling stops at the maximum", 64, newfsmStateReason(fsmNotificationRecv, cease(bgp.BGP_ERROR_SUB_ADMINISTRATIVE_SHUTDOWN), nil), idleHoldTimeMax, idleHoldTimeMax},
 		{"maximum stays", idleHoldTimeMax, newfsmStateReason(fsmNotificationSent, holdTimerExpired, nil), idleHoldTimeMax, idleHoldTimeMax},
-		{"reset uses idle-hold-time-after-reset", 16, newfsmStateReason(fsmNotificationSent, cease(bgp.BGP_ERROR_SUB_ADMINISTRATIVE_RESET), nil), afterReset, idleHoldTimeInitial},
+		{"reset uses idle-hold-time-after-reset", 16, newfsmStateReason(fsmAdminReset, cease(bgp.BGP_ERROR_SUB_ADMINISTRATIVE_RESET), nil), afterReset, idleHoldTimeInitial},
+		{"reset sent as hard reset uses idle-hold-time-after-reset", 16, newfsmStateReason(fsmAdminReset, cease(bgp.BGP_ERROR_SUB_HARD_RESET), nil), afterReset, idleHoldTimeInitial},
+		{"reset without a session uses idle-hold-time-after-reset", 16, newfsmStateReason(fsmAdminReset, nil, nil), afterReset, idleHoldTimeInitial},
 		{"admin down goes back to the initial value", 16, newfsmStateReason(fsmAdminDown, nil, nil), idleHoldTimeInitial, idleHoldTimeInitial},
 		{"read failure keeps the value", 4, newfsmStateReason(fsmReadFailed, nil, nil), 4, 4},
 		{"write failure keeps the value", 4, newfsmStateReason(fsmWriteFailed, nil, nil), 4, 4},
-		{"graceful restart keeps the value", 4, newfsmStateReason(fsmGracefulRestart, nil, nil), 4, 4},
-		{"restart timer expiry keeps the value", 4, newfsmStateReason(fsmRestartTimerExpired, nil, nil), 4, 4},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -2003,5 +2234,1014 @@ func TestNextIdleHoldTime(t *testing.T) {
 			assert.Equal(t, tt.wantHold, hold)
 			assert.Equal(t, tt.wantBackoff, backoff)
 		})
+	}
+}
+
+// The connection that loses a collision is closed with Cease/Connection
+// Collision Resolution (RFC 4271 Section 6.8), and the other one gets
+// nothing.
+func TestResolveCollision(t *testing.T) {
+	tests := []struct {
+		name         string
+		localID      string
+		remoteID     string
+		wantOutgoing bool
+	}{
+		{"local ID is higher", "10.0.0.9", "10.0.0.1", true},
+		{"remote ID is higher", "10.0.0.1", "10.0.0.9", false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			incoming := NewMockConnection()
+			outgoing := NewMockConnection()
+			p, h := makePeerAndHandler(incoming)
+			t.Cleanup(func() {
+				cleanPeerAndHandler(p, h)
+				outgoing.Close()
+			})
+			p.fsm.gConf.Config.RouterId = netip.MustParseAddr(tt.localID)
+
+			open, err := bgp.NewBGPOpenMessage(65002, 90, netip.MustParseAddr(tt.remoteID), nil)
+			require.NoError(t, err)
+
+			keepOutgoing := p.fsm.resolveCollision(open.Body.(*bgp.BGPOpen), incoming, outgoing)
+			require.Equal(t, tt.wantOutgoing, keepOutgoing)
+
+			loser, winner := outgoing, incoming
+			if tt.wantOutgoing {
+				loser, winner = incoming, outgoing
+			}
+			require.Eventually(t, func() bool { return len(loser.GetSentMessages()) > 0 },
+				time.Second, 10*time.Millisecond)
+			sent, err := bgp.ParseBGPMessage(loser.GetSentMessages()[0])
+			require.NoError(t, err)
+			require.Equal(t, uint8(bgp.BGP_MSG_NOTIFICATION), sent.Header.Type)
+			n := sent.Body.(*bgp.BGPNotification)
+			require.Equal(t, uint8(bgp.BGP_ERROR_CEASE), n.ErrorCode)
+			require.Equal(t, uint8(bgp.BGP_ERROR_SUB_CONNECTION_COLLISION_RESOLUTION), n.ErrorSubcode)
+			require.Empty(t, winner.GetSentMessages())
+		})
+	}
+}
+
+// sentMessage waits for the n-th message sent on m and returns it.
+func sentMessage(t *testing.T, m *MockConnection, n int) *bgp.BGPMessage {
+	t.Helper()
+	require.Eventually(t, func() bool { return len(m.GetSentMessages()) > n },
+		time.Second, 10*time.Millisecond)
+	msg, err := bgp.ParseBGPMessage(m.GetSentMessages()[n])
+	require.NoError(t, err)
+	return msg
+}
+
+func requireCollisionCease(t *testing.T, msg *bgp.BGPMessage) {
+	t.Helper()
+	require.Equal(t, uint8(bgp.BGP_MSG_NOTIFICATION), msg.Header.Type)
+	n := msg.Body.(*bgp.BGPNotification)
+	require.Equal(t, uint8(bgp.BGP_ERROR_CEASE), n.ErrorCode)
+	require.Equal(t, uint8(bgp.BGP_ERROR_SUB_CONNECTION_COLLISION_RESOLUTION), n.ErrorSubcode)
+}
+
+// In OpenConfirm on the incoming connection, the peer's OPEN arrives on our
+// own connection. RFC 4271 Section 6.8 requires the collision to be
+// resolved then. openconfirm() used to ignore the outgoing connection, so
+// the session went to Idle when the peer closed the incoming one.
+// https://github.com/osrg/gobgp/issues/3741
+func TestFSMHandlerOpenconfirm_Collision(t *testing.T) {
+	tests := []struct {
+		name         string
+		localID      string
+		remoteID     string
+		wantOutgoing bool
+	}{
+		{"local ID is higher", "10.0.0.9", "10.0.0.1", true},
+		{"remote ID is higher", "10.0.0.1", "10.0.0.9", false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			incoming := NewMockConnection()
+			outgoing := NewMockConnection()
+			p, h := makePeerAndHandler(incoming)
+			t.Cleanup(func() {
+				cleanPeerAndHandler(p, h)
+				incoming.Close()
+				outgoing.Close()
+			})
+			p.fsm.gConf.Config.RouterId = netip.MustParseAddr(tt.localID)
+
+			open, err := bgp.NewBGPOpenMessage(65002, 90, netip.MustParseAddr(tt.remoteID), nil)
+			require.NoError(t, err)
+			p.fsm.outgoingConnCh <- outgoingConn{conn: outgoing, open: open}
+
+			type result struct {
+				state  bgp.FSMState
+				reason *fsmStateReason
+			}
+			done := make(chan result, 1)
+			go func() {
+				state, reason := h.openconfirm(t.Context())
+				done <- result{state, reason}
+			}()
+
+			loser, winner := outgoing, incoming
+			if tt.wantOutgoing {
+				loser, winner = incoming, outgoing
+			}
+			requireCollisionCease(t, sentMessage(t, loser, 0))
+			if tt.wantOutgoing {
+				// openconfirm() answers the OPEN on our connection.
+				msg := sentMessage(t, winner, 0)
+				require.Equal(t, uint8(bgp.BGP_MSG_KEEPALIVE), msg.Header.Type)
+			}
+
+			go winner.PushBgpMessage(bgp.NewBGPKeepAliveMessage())
+			select {
+			case r := <-done:
+				require.Equal(t, bgp.BGP_FSM_ESTABLISHED, r.state)
+			case <-time.After(5 * time.Second):
+				t.Fatal("the FSM state function did not return")
+			}
+			require.Same(t, winner, p.fsm.conn)
+			if tt.wantOutgoing {
+				require.Same(t, open, p.fsm.recvOpen)
+			}
+		})
+	}
+}
+
+// active() can start a new outgoing connection manager and then take the
+// connection that the previous manager left. The new manager must not keep
+// running: it would open another connection to the peer.
+func TestFSMHandlerActive_StopsManagerWithOutgoingConn(t *testing.T) {
+	m := NewMockConnection()
+	p, h := makePeerAndHandler(m)
+	t.Cleanup(func() { cleanPeerAndHandler(p, h) })
+
+	outgoing := NewMockConnection()
+	t.Cleanup(func() { outgoing.Close() })
+	open, err := bgp.NewBGPOpenMessage(65002, 90, netip.MustParseAddr("10.0.0.1"), nil)
+	require.NoError(t, err)
+	p.fsm.outgoingConnCh <- outgoingConn{conn: outgoing, open: open}
+
+	state, _ := h.active(t.Context())
+	require.Equal(t, bgp.BGP_FSM_OPENCONFIRM, state)
+	require.Same(t, outgoing, p.fsm.conn)
+	require.NotNil(t, p.fsm.outgoingConnMgr)
+	require.Error(t, p.fsm.outgoingConnMgr.ctx.Err())
+}
+
+// In OpenSent on the incoming connection, the peer's OPEN arrives on our own
+// connection before the one on the incoming connection. opensent() used to
+// switch to our connection without resolving the collision: the incoming
+// connection was neither closed nor used, and opensent() did not return
+// until the peer sent something on it.
+// https://github.com/osrg/gobgp/issues/3751
+func TestFSMHandlerOpensent_OutgoingOpenFirst(t *testing.T) {
+	tests := []struct {
+		name         string
+		localID      string
+		remoteID     string
+		wantOutgoing bool
+	}{
+		{"local ID is higher", "10.0.0.9", "10.0.0.1", true},
+		{"remote ID is higher", "10.0.0.1", "10.0.0.9", false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			incoming := NewMockConnection()
+			outgoing := NewMockConnection()
+			p, h := makePeerAndHandler(incoming)
+			t.Cleanup(func() {
+				cleanPeerAndHandler(p, h)
+				incoming.Close()
+				outgoing.Close()
+			})
+			p.fsm.opensentHoldTime = 10
+			p.fsm.gConf.Config.RouterId = netip.MustParseAddr(tt.localID)
+			// The manager that sent the connection has returned.
+			p.fsm.outgoingConnMgr = &outgoingConnManager{fsm: p.fsm}
+			p.fsm.outgoingConnMgr.state.Store(bgp.BGP_FSM_OPENSENT)
+
+			open, err := bgp.NewBGPOpenMessage(65002, 90, netip.MustParseAddr(tt.remoteID), nil)
+			require.NoError(t, err)
+			p.fsm.outgoingConnCh <- outgoingConn{conn: outgoing, open: open}
+
+			type result struct {
+				state  bgp.FSMState
+				reason *fsmStateReason
+			}
+			done := make(chan result, 1)
+			go func() {
+				state, reason := h.opensent(t.Context())
+				done <- result{state, reason}
+			}()
+
+			if tt.wantOutgoing {
+				requireCollisionCease(t, sentMessage(t, incoming, 0))
+				msg := sentMessage(t, outgoing, 0)
+				require.Equal(t, uint8(bgp.BGP_MSG_KEEPALIVE), msg.Header.Type)
+			} else {
+				requireCollisionCease(t, sentMessage(t, outgoing, 0))
+				// Still in OpenSent: the OPEN on the incoming
+				// connection moves it to OpenConfirm.
+				go incoming.PushBgpMessage(open)
+				msg := sentMessage(t, incoming, 0)
+				require.Equal(t, uint8(bgp.BGP_MSG_KEEPALIVE), msg.Header.Type)
+			}
+
+			select {
+			case r := <-done:
+				require.Equal(t, bgp.BGP_FSM_OPENCONFIRM, r.state)
+			case <-time.After(5 * time.Second):
+				t.Fatal("the FSM state function did not return")
+			}
+			if tt.wantOutgoing {
+				require.Same(t, outgoing, p.fsm.conn)
+				require.Same(t, open, p.fsm.recvOpen)
+			} else {
+				require.Same(t, incoming, p.fsm.conn)
+			}
+		})
+	}
+}
+
+// startManagerToListener starts an outgoing connection manager that
+// connects to a local listener after delay, and returns both.
+func startManagerToListener(t *testing.T, delay time.Duration) (*outgoingConnManager, net.Listener) {
+	t.Helper()
+
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	t.Cleanup(func() { l.Close() })
+
+	m := NewMockConnection()
+	p, h := makePeerAndHandler(m)
+	t.Cleanup(func() { cleanPeerAndHandler(p, h) })
+	p.fsm.gConf.Config.RouterId = netip.MustParseAddr("10.0.0.9")
+	conf := p.fsm.pConf.ReadCopy()
+	conf.Config.LocalAs = 65001
+	conf.Timers.Config.HoldTime = 90
+	conf.State.NeighborAddress = netip.MustParseAddr("127.0.0.1")
+	conf.Transport.Config.RemotePort = uint16(l.Addr().(*net.TCPAddr).Port)
+	conf.Transport.Config.LocalAddress = netip.MustParseAddr("127.0.0.1")
+	p.fsm.pConf.Update(&conf)
+
+	ocm := newOutGoingConnManager(t.Context(), p.fsm, delay)
+	t.Cleanup(func() { ocm.stop(nil) })
+	return ocm, l
+}
+
+// The manager moves to OpenSent before its OPEN goes out. opensent() used
+// to read the state as Connect between the OPEN and the state change, and
+// stopped the manager, which closed a connection that the peer may keep.
+// https://github.com/osrg/gobgp/issues/3751
+func TestOutgoingConnManager_OpenSentBeforeOpen(t *testing.T) {
+	ocm, l := startManagerToListener(t, 0)
+
+	conn, err := l.Accept()
+	require.NoError(t, err)
+	t.Cleanup(func() { conn.Close() })
+	require.NoError(t, conn.SetReadDeadline(time.Now().Add(5*time.Second)))
+	msg, err := readAll(conn, bgp.BGP_HEADER_LENGTH)
+	require.NoError(t, err)
+	require.Equal(t, uint8(bgp.BGP_MSG_OPEN), msg[18])
+
+	require.Equal(t, bgp.BGP_FSM_OPENSENT, ocm.state.Load())
+	require.False(t, ocm.state.CompareAndSwap(bgp.BGP_FSM_CONNECT, bgp.BGP_FSM_IDLE))
+}
+
+// When opensent() takes the manager over while it is connecting, the
+// manager closes the new connection without sending its OPEN.
+func TestOutgoingConnManager_StoppedBeforeOpen(t *testing.T) {
+	ocm, l := startManagerToListener(t, 2*time.Second)
+
+	// connectLoop() waits 2 seconds before it connects. Take the manager
+	// over while it waits there, so that it connects after that. Taken
+	// over before connectLoop(), it returns without connecting.
+	time.Sleep(500 * time.Millisecond)
+	require.True(t, ocm.state.CompareAndSwap(bgp.BGP_FSM_CONNECT, bgp.BGP_FSM_IDLE))
+
+	require.NoError(t, l.(*net.TCPListener).SetDeadline(time.Now().Add(5*time.Second)))
+	conn, err := l.Accept()
+	require.NoError(t, err)
+	t.Cleanup(func() { conn.Close() })
+	require.NoError(t, conn.SetReadDeadline(time.Now().Add(5*time.Second)))
+	buf := make([]byte, bgp.BGP_HEADER_LENGTH)
+	n, err := conn.Read(buf)
+	require.Equal(t, 0, n)
+	require.ErrorIs(t, err, io.EOF)
+
+	ocm.wg.Wait()
+}
+
+// The delay given to the manager is used only for its first connection.
+// When that connection fails, the manager waits the retry delay before it
+// connects again.
+func TestOutgoingConnManager_RetryDelay(t *testing.T) {
+	_, l := startManagerToListener(t, 0)
+
+	require.NoError(t, l.(*net.TCPListener).SetDeadline(time.Now().Add(5*time.Second)))
+	conn, err := l.Accept()
+	require.NoError(t, err)
+	require.Equal(t, uint8(bgp.BGP_MSG_OPEN), readMessage(t, conn).Header.Type)
+
+	start := time.Now()
+	conn.Close()
+
+	conn, err = l.Accept()
+	require.NoError(t, err)
+	t.Cleanup(func() { conn.Close() })
+	// connectRetryDelay(minConnectRetryInterval) is at least 0.75 * 2s.
+	require.GreaterOrEqual(t, time.Since(start), 1500*time.Millisecond)
+}
+
+// readMessage reads one BGP message from conn.
+func readMessage(t *testing.T, conn net.Conn) *bgp.BGPMessage {
+	t.Helper()
+	require.NoError(t, conn.SetReadDeadline(time.Now().Add(5*time.Second)))
+	hdr, err := readAll(conn, bgp.BGP_HEADER_LENGTH)
+	require.NoError(t, err)
+	body, err := readAll(conn, int(binary.BigEndian.Uint16(hdr[16:18]))-bgp.BGP_HEADER_LENGTH)
+	require.NoError(t, err)
+	msg, err := bgp.ParseBGPMessage(append(hdr, body...))
+	require.NoError(t, err)
+	return msg
+}
+
+// A manager stopped with a NOTIFICATION sends it on the connection on which
+// it sent its OPEN, and on a connection that it left in outgoingConnCh.
+func TestOutgoingConnManager_StopWithNotification(t *testing.T) {
+	ocm, l := startManagerToListener(t, 0)
+
+	conn, err := l.Accept()
+	require.NoError(t, err)
+	t.Cleanup(func() { conn.Close() })
+	require.Equal(t, uint8(bgp.BGP_MSG_OPEN), readMessage(t, conn).Header.Type)
+
+	left := NewMockConnection()
+	t.Cleanup(func() { left.Close() })
+	open, err := bgp.NewBGPOpenMessage(65002, 90, netip.MustParseAddr("10.0.0.1"), nil)
+	require.NoError(t, err)
+	ocm.fsm.outgoingConnCh <- outgoingConn{conn: left, open: open}
+
+	ocm.stop(bgp.NewBGPNotificationMessage(bgp.BGP_ERROR_CEASE, bgp.BGP_ERROR_SUB_CONNECTION_COLLISION_RESOLUTION, nil))
+
+	requireCollisionCease(t, readMessage(t, conn))
+	requireCollisionCease(t, sentMessage(t, left, 0))
+}
+
+// When the session goes to Idle, a manager that is still connecting is
+// stopped: in Idle we make no connection to the peer.
+func TestOutgoingConnManager_KeepForIdle_Connecting(t *testing.T) {
+	ocm, _ := startManagerToListener(t, time.Minute)
+
+	require.False(t, ocm.keepForIdle())
+	require.Error(t, ocm.ctx.Err())
+}
+
+// A manager that sent its OPEN is kept when the session goes to Idle.
+func TestOutgoingConnManager_KeepForIdle_OpenSent(t *testing.T) {
+	ocm, l := startManagerToListener(t, 0)
+
+	conn, err := l.Accept()
+	require.NoError(t, err)
+	t.Cleanup(func() { conn.Close() })
+	require.Equal(t, uint8(bgp.BGP_MSG_OPEN), readMessage(t, conn).Header.Type)
+
+	require.True(t, ocm.keepForIdle())
+	require.NoError(t, ocm.ctx.Err())
+}
+
+// A connection that the manager left in outgoingConnCh is kept when the
+// session goes to Idle.
+func TestOutgoingConnManager_KeepForIdle_ConnInChannel(t *testing.T) {
+	m := NewMockConnection()
+	p, h := makePeerAndHandler(m)
+	t.Cleanup(func() { cleanPeerAndHandler(p, h) })
+
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel() // the manager has returned
+	ocm := &outgoingConnManager{ctx: ctx, cancel: cancel, fsm: p.fsm}
+
+	outgoing := NewMockConnection()
+	t.Cleanup(func() { outgoing.Close() })
+	open, err := bgp.NewBGPOpenMessage(65002, 90, netip.MustParseAddr("10.0.0.1"), nil)
+	require.NoError(t, err)
+	p.fsm.outgoingConnCh <- outgoingConn{conn: outgoing, open: open}
+
+	require.True(t, ocm.keepForIdle())
+}
+
+// TestRecvMessageloop_DiscardsAs4AttrsFromNewSpeaker verifies that AS4_PATH
+// and AS4_AGGREGATOR received on a session where both sides use four-octet AS
+// numbers are discarded instead of being merged into AS_PATH and AGGREGATOR
+// (RFC 6793 Section 4.1).
+func TestRecvMessageloop_DiscardsAs4AttrsFromNewSpeaker(t *testing.T) {
+	assert := assert.New(t)
+
+	raw := buildUpdate([]byte{
+		0x40, 0x01, 0x01, 0x00, // ORIGIN: IGP
+		0x40, 0x02, 0x0a, 0x02, 0x02, 0x00, 0x00, 0xfd, 0xe9, 0x00, 0x00, 0xfd, 0xea, // AS_PATH: 65001 65002
+		0x40, 0x03, 0x04, 0x0a, 0x00, 0x00, 0x01, // NEXT_HOP: 10.0.0.1
+		0xc0, 0x07, 0x08, 0x00, 0x00, 0xfd, 0xe9, 0x0a, 0x00, 0x00, 0x01, // AGGREGATOR: 65001 10.0.0.1
+		0xc0, 0x11, 0x06, 0x02, 0x01, 0x00, 0x00, 0xfd, 0xeb, // AS4_PATH: 65003
+		0xc0, 0x12, 0x08, 0x00, 0x00, 0xfd, 0xed, 0x0a, 0x00, 0x00, 0x02, // AS4_AGGREGATOR: 65005 10.0.0.2
+	}, []byte{0x18, 0xc0, 0xa8, 0x01}) // 192.168.1.0/24
+
+	fmsg, n := recvUpdate(t, raw)
+	assert.Nil(n)
+	if !assert.NotNil(fmsg) {
+		return
+	}
+	assert.Equal(bgp.ERROR_HANDLING_NONE, fmsg.handling)
+	body := fmsg.MsgData.(*bgp.BGPMessage).Body.(*bgp.BGPUpdate)
+	var asPath *bgp.PathAttributeAsPath
+	var aggregator *bgp.PathAttributeAggregator
+	for _, a := range body.PathAttributes {
+		switch a := a.(type) {
+		case *bgp.PathAttributeAsPath:
+			asPath = a
+		case *bgp.PathAttributeAggregator:
+			aggregator = a
+		case *bgp.PathAttributeAs4Path, *bgp.PathAttributeAs4Aggregator:
+			t.Errorf("%s was not discarded", a.GetType())
+		}
+	}
+	if assert.NotNil(asPath) && assert.Len(asPath.Value, 1) {
+		assert.Equal([]uint32{65001, 65002}, asPath.Value[0].GetAS())
+	}
+	if assert.NotNil(aggregator) {
+		assert.Equal(uint32(65001), aggregator.Value.AS)
+		assert.Equal(netip.MustParseAddr("10.0.0.1"), aggregator.Value.Address)
+	}
+}
+
+func requireAdminResetCease(t *testing.T, msg *bgp.BGPMessage) {
+	t.Helper()
+	require.Equal(t, uint8(bgp.BGP_MSG_NOTIFICATION), msg.Header.Type)
+	n := msg.Body.(*bgp.BGPNotification)
+	require.Equal(t, uint8(bgp.BGP_ERROR_CEASE), n.ErrorCode)
+	require.Equal(t, uint8(bgp.BGP_ERROR_SUB_ADMINISTRATIVE_RESET), n.ErrorSubcode)
+}
+
+// ResetPeer in Idle restarts the idle hold timer with
+// idle-hold-time-after-reset and resets the backoff.
+// https://github.com/osrg/gobgp/issues/3740
+func TestFSMHandlerIdle_Reset(t *testing.T) {
+	m := NewMockConnection()
+	p, h := makePeerAndHandler(m)
+	t.Cleanup(func() { cleanPeerAndHandler(p, h) })
+
+	conf := p.fsm.pConf.ReadCopy()
+	conf.Timers.Config.IdleHoldTimeAfterReset = 1
+	p.fsm.pConf.Update(&conf)
+	p.fsm.idleHoldTime = 64
+	p.fsm.idleHoldBackoff = 64
+
+	p.reset(nil)
+	start := time.Now()
+	state, reason := h.idle(t.Context())
+	require.Equal(t, bgp.BGP_FSM_ACTIVE, state)
+	require.Equal(t, fsmIdleTimerExpired, reason.Type)
+	require.Less(t, time.Since(start), 5*time.Second)
+	require.Equal(t, float64(1), p.fsm.idleHoldTime)
+	require.Equal(t, float64(idleHoldTimeInitial), p.fsm.idleHoldBackoff)
+}
+
+// ResetPeer in Idle is ignored while the peer is administratively down.
+func TestFSMHandlerIdle_ResetWhileAdminDown(t *testing.T) {
+	m := NewMockConnection()
+	p, h := makePeerAndHandler(m)
+	t.Cleanup(func() { cleanPeerAndHandler(p, h) })
+
+	conf := p.fsm.pConf.ReadCopy()
+	conf.Timers.Config.IdleHoldTimeAfterReset = 30
+	p.fsm.pConf.Update(&conf)
+	p.fsm.adminState.Store(adminStateDown)
+	p.fsm.idleHoldTime = 1
+	p.fsm.idleHoldBackoff = 1
+
+	p.reset(nil)
+	ctx, cancel := context.WithTimeout(t.Context(), 200*time.Millisecond)
+	defer cancel()
+	state, _ := h.idle(ctx)
+	require.Equal(t, bgp.FSMState(-1), state)
+	require.Empty(t, p.fsm.resetCh)
+	require.Equal(t, float64(1), p.fsm.idleHoldTime)
+}
+
+// changeadminState rejects a request for the current admin state, and
+// State.AdminDown follows the admin state.
+// https://github.com/osrg/gobgp/issues/3788
+func TestChangeAdminState(t *testing.T) {
+	m := NewMockConnection()
+	p, h := makePeerAndHandler(m)
+	t.Cleanup(func() { cleanPeerAndHandler(p, h) })
+
+	require.Error(t, h.changeadminState(adminStateUp))
+	require.False(t, p.fsm.pConf.ReadOnly().State.AdminDown)
+
+	for _, s := range []adminState{adminStatePfxCt, adminStateDown, adminStateUp, adminStateDown} {
+		require.NoError(t, h.changeadminState(s))
+		require.Equal(t, s, p.fsm.adminState.Load())
+		require.Equal(t, s != adminStateUp, p.fsm.pConf.ReadOnly().State.AdminDown)
+		require.Error(t, h.changeadminState(s))
+		require.Equal(t, s != adminStateUp, p.fsm.pConf.ReadOnly().State.AdminDown)
+	}
+}
+
+// EnablePeer of an enabled peer in Idle does not restart the idle hold
+// timer.
+// https://github.com/osrg/gobgp/issues/3788
+func TestFSMHandlerIdle_AdminStateUpWhileUp(t *testing.T) {
+	m := NewMockConnection()
+	p, h := makePeerAndHandler(m)
+	t.Cleanup(func() { cleanPeerAndHandler(p, h) })
+
+	p.fsm.idleHoldTime = 1
+	start := time.Now()
+	go func() {
+		time.Sleep(500 * time.Millisecond)
+		p.fsm.adminStateCh <- adminStateOperation{adminStateUp, nil}
+	}()
+	state, _ := h.idle(t.Context())
+	require.Equal(t, bgp.BGP_FSM_ACTIVE, state)
+	require.Less(t, time.Since(start), 1400*time.Millisecond)
+}
+
+// ResetPeer in Active goes to Idle. The connection of the manager, on which
+// the OPEN was sent, is closed with Cease/Administrative Reset.
+func TestFSMHandlerActive_Reset(t *testing.T) {
+	ocm, l := startManagerToListener(t, 0)
+	fsm := ocm.fsm
+	fsm.outgoingConnMgr = ocm
+
+	conn, err := l.Accept()
+	require.NoError(t, err)
+	t.Cleanup(func() { conn.Close() })
+	require.Equal(t, uint8(bgp.BGP_MSG_OPEN), readMessage(t, conn).Header.Type)
+	require.Eventually(t, func() bool { return ocm.state.Load() == bgp.BGP_FSM_OPENSENT },
+		time.Second, 10*time.Millisecond)
+
+	fsm.resetCh <- nil
+	state, reason := fsm.h.active(t.Context())
+	require.Equal(t, bgp.BGP_FSM_IDLE, state)
+	require.Equal(t, fsmAdminReset, reason.Type)
+	require.Nil(t, reason.BGPNotification)
+	require.Error(t, ocm.ctx.Err())
+	requireAdminResetCease(t, readMessage(t, conn))
+}
+
+// ResetPeer in OpenSent and OpenConfirm sends Cease/Administrative Reset
+// and goes to Idle.
+func TestFSMHandler_ResetBeforeEstablished(t *testing.T) {
+	tests := []struct {
+		name  string
+		state func(*fsmHandler, context.Context) (bgp.FSMState, *fsmStateReason)
+	}{
+		{"opensent", (*fsmHandler).opensent},
+		{"openconfirm", (*fsmHandler).openconfirm},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			m := NewMockConnection()
+			p, h := makePeerAndHandler(m)
+			t.Cleanup(func() { cleanPeerAndHandler(p, h) })
+			p.fsm.opensentHoldTime = 10
+			conf := p.fsm.pConf.ReadCopy()
+			conf.Timers.Config.KeepaliveInterval = 10
+			p.fsm.pConf.Update(&conf)
+
+			p.reset(nil)
+			state, reason := tt.state(h, t.Context())
+			require.Equal(t, bgp.BGP_FSM_IDLE, state)
+			require.Equal(t, fsmAdminReset, reason.Type)
+			require.Equal(t, uint8(bgp.BGP_ERROR_SUB_ADMINISTRATIVE_RESET), reason.BGPNotification.ErrorSubcode)
+			requireAdminResetCease(t, sentMessage(t, m, 0))
+		})
+	}
+}
+
+// grAfiSafi returns an AfiSafi with graceful restart and long-lived graceful
+// restart configured.
+func grAfiSafi(name oc.AfiSafiType, family bgp.Family) oc.AfiSafi {
+	var a oc.AfiSafi
+	a.Config.AfiSafiName = name
+	a.Config.Enabled = true
+	a.State.Family = family
+	a.MpGracefulRestart.Config.Enabled = true
+	a.LongLivedGracefulRestart.Config.Enabled = true
+	a.LongLivedGracefulRestart.Config.RestartTime = 3600
+	return a
+}
+
+// grOpen returns an OPEN for ipv4-unicast and ipv6-unicast with caps.
+func grOpen(t *testing.T, caps ...bgp.ParameterCapabilityInterface) *bgp.BGPMessage {
+	t.Helper()
+	caps = append(caps,
+		bgp.NewCapMultiProtocol(bgp.RF_IPv4_UC),
+		bgp.NewCapMultiProtocol(bgp.RF_IPv6_UC),
+		bgp.NewCapFourOctetASNumber(65001))
+	m, err := bgp.NewBGPOpenMessage(65001, 90, netip.MustParseAddr("10.0.0.1"),
+		[]bgp.OptionParameterInterface{bgp.NewOptionParameterCapability(caps)})
+	require.NoError(t, err)
+	return m
+}
+
+// grFirstSession sets up a peer whose first session negotiated graceful
+// restart with the N bit and long-lived graceful restart, for ipv4-unicast
+// and ipv6-unicast. The session has ended, and the FSM is in Idle.
+func grFirstSession(t *testing.T) (*peer, *fsmHandler, *MockConnection) {
+	t.Helper()
+	m := NewMockConnection()
+	m.SetRemoteAddr("10.0.0.1")
+	p, h := makePeerAndHandler(m)
+	t.Cleanup(func() { cleanPeerAndHandler(p, h) })
+
+	conf := p.fsm.pConf.ReadCopy()
+	conf.Config.PeerAs = 65001
+	conf.Config.LocalAs = 65000
+	conf.Timers.Config.HoldTime = 90
+	conf.GracefulRestart.Config.Enabled = true
+	conf.GracefulRestart.Config.NotificationEnabled = true
+	conf.GracefulRestart.Config.LongLivedEnabled = true
+	conf.AfiSafis = []oc.AfiSafi{
+		grAfiSafi(oc.AFI_SAFI_TYPE_IPV4_UNICAST, bgp.RF_IPv4_UC),
+		grAfiSafi(oc.AFI_SAFI_TYPE_IPV6_UNICAST, bgp.RF_IPv6_UC),
+	}
+	p.fsm.pConf.Update(&conf)
+
+	p.fsm.recvOpen = grOpen(t,
+		bgp.NewCapGracefulRestart(false, true, 120, []*bgp.CapGracefulRestartTuple{
+			bgp.NewCapGracefulRestartTuple(bgp.RF_IPv4_UC, true),
+			bgp.NewCapGracefulRestartTuple(bgp.RF_IPv6_UC, true),
+		}),
+		bgp.NewCapLongLivedGracefulRestart([]*bgp.CapLongLivedGracefulRestartTuple{
+			bgp.NewCapLongLivedGracefulRestartTuple(bgp.RF_IPv4_UC, true, 3600),
+			bgp.NewCapLongLivedGracefulRestartTuple(bgp.RF_IPv6_UC, true, 3600),
+		}))
+	p.fsm.stateChange(bgp.BGP_FSM_ESTABLISHED, newfsmStateReason(fsmOpenMsgNegotiated, nil, nil))
+
+	s := p.fsm.pConf.ReadOnly()
+	require.True(t, s.GracefulRestart.State.Enabled)
+	require.True(t, s.GracefulRestart.State.NotificationEnabled)
+	require.True(t, s.GracefulRestart.State.LongLivedEnabled)
+	for _, a := range s.AfiSafis {
+		require.True(t, a.MpGracefulRestart.State.Received)
+		require.True(t, a.LongLivedGracefulRestart.State.Received)
+	}
+
+	p.fsm.stateChange(bgp.BGP_FSM_IDLE, newfsmStateReason(fsmReadFailed, nil, nil))
+	return p, h, m
+}
+
+// A peer without a configured AS is external or internal depending on the AS
+// in its OPEN. The internal one sends an empty AS_PATH for its own routes.
+// The AS in the OPEN also decides if the peer is in the same confederation.
+func TestFSMStateChange_PeerTypeWithoutConfiguredPeerAs(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		localAS    uint32
+		members    []uint32
+		wantEBGP   bool
+		wantConfed bool
+	}{
+		{name: "internal", localAS: 65001},
+		{name: "external", localAS: 65000, wantEBGP: true},
+		{name: "confederation", localAS: 65000, members: []uint32{65001}, wantEBGP: true, wantConfed: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			m := NewMockConnection()
+			m.SetRemoteAddr("10.0.0.1")
+			p, h := makePeerAndHandler(m)
+			t.Cleanup(func() { cleanPeerAndHandler(p, h) })
+
+			p.fsm.gConf.Confederation.Config.MemberAsList = tc.members
+			conf := p.fsm.pConf.ReadCopy()
+			conf.Config.LocalAs = tc.localAS
+			p.fsm.pConf.Update(&conf)
+
+			// grOpen carries AS 65001.
+			p.fsm.recvOpen = grOpen(t)
+			p.fsm.stateChange(bgp.BGP_FSM_ESTABLISHED, newfsmStateReason(fsmOpenMsgNegotiated, nil, nil))
+
+			assert.Equal(t, tc.wantEBGP, p.fsm.isEBGP)
+			assert.Equal(t, tc.wantConfed, p.fsm.isConfed)
+		})
+	}
+}
+
+// The next session has no graceful restart capability. Nothing of the
+// negotiated graceful restart State of the first session is kept.
+func TestFSMStateChange_GracefulRestartCapabilityRemoved(t *testing.T) {
+	p, _, _ := grFirstSession(t)
+
+	p.fsm.recvOpen = grOpen(t)
+	p.fsm.stateChange(bgp.BGP_FSM_ESTABLISHED, newfsmStateReason(fsmOpenMsgNegotiated, nil, nil))
+
+	s := p.fsm.pConf.ReadOnly()
+	assert.False(t, s.GracefulRestart.State.Enabled)
+	assert.Zero(t, s.GracefulRestart.State.PeerRestartTime)
+	assert.False(t, s.GracefulRestart.State.NotificationEnabled)
+	assert.False(t, s.GracefulRestart.State.LongLivedEnabled)
+	for _, a := range s.AfiSafis {
+		assert.False(t, a.MpGracefulRestart.State.Enabled, a.State.Family)
+		assert.False(t, a.MpGracefulRestart.State.Received, a.State.Family)
+		assert.False(t, a.LongLivedGracefulRestart.State.Enabled, a.State.Family)
+		assert.False(t, a.LongLivedGracefulRestart.State.Received, a.State.Family)
+		assert.Zero(t, a.LongLivedGracefulRestart.State.PeerRestartTime, a.State.Family)
+	}
+	n := p.grNegotiated()
+	assert.Nil(t, n.GR)
+	assert.Nil(t, n.LLGR)
+}
+
+// The next session has graceful restart for ipv4-unicast only, without the
+// N bit and without long-lived graceful restart.
+func TestFSMStateChange_GracefulRestartFamilyRemoved(t *testing.T) {
+	p, _, _ := grFirstSession(t)
+
+	p.fsm.recvOpen = grOpen(t,
+		bgp.NewCapGracefulRestart(false, false, 60, []*bgp.CapGracefulRestartTuple{
+			bgp.NewCapGracefulRestartTuple(bgp.RF_IPv4_UC, true),
+		}))
+	p.fsm.stateChange(bgp.BGP_FSM_ESTABLISHED, newfsmStateReason(fsmOpenMsgNegotiated, nil, nil))
+
+	s := p.fsm.pConf.ReadOnly()
+	assert.True(t, s.GracefulRestart.State.Enabled)
+	assert.Equal(t, uint16(60), s.GracefulRestart.State.PeerRestartTime)
+	assert.False(t, s.GracefulRestart.State.NotificationEnabled)
+	assert.False(t, s.GracefulRestart.State.LongLivedEnabled)
+	assert.True(t, s.GetAfiSafi(bgp.RF_IPv4_UC).MpGracefulRestart.State.Received)
+	assert.False(t, s.GetAfiSafi(bgp.RF_IPv6_UC).MpGracefulRestart.State.Received)
+	for _, a := range s.AfiSafis {
+		assert.False(t, a.LongLivedGracefulRestart.State.Received, a.State.Family)
+	}
+	n := p.grNegotiated()
+	require.NotNil(t, n.GR)
+	assert.Equal(t, uint16(60), n.GR.Time)
+	assert.Nil(t, n.LLGR)
+}
+
+// When the TCP connection of a session without graceful restart fails, the
+// session does not end as a graceful restart, even if the previous session
+// negotiated it.
+func TestFSMHandlerEstablished_NoGracefulRestartAfterCapabilityRemoved(t *testing.T) {
+	p, h, m := grFirstSession(t)
+
+	p.fsm.recvOpen = grOpen(t)
+	p.fsm.stateChange(bgp.BGP_FSM_ESTABLISHED, newfsmStateReason(fsmOpenMsgNegotiated, nil, nil))
+
+	type result struct {
+		state  bgp.FSMState
+		reason *fsmStateReason
+	}
+	ch := make(chan result, 1)
+	go func() {
+		state, reason := h.established(t.Context())
+		ch <- result{state, reason}
+	}()
+	m.remote.Close()
+
+	select {
+	case r := <-ch:
+		require.Equal(t, bgp.BGP_FSM_IDLE, r.state)
+		require.Equal(t, fsmReadFailed, r.reason.Type)
+	case <-time.After(5 * time.Second):
+		t.Fatal("established() did not return")
+	}
+}
+
+// A new connection from the peer while the session is established ends the
+// session when the peer advertised graceful restart or long-lived graceful
+// restart for one or more families (RFC 4724 Section 4.2). The old
+// connection is closed without a NOTIFICATION, and active() takes the new
+// one. Otherwise the new connection is closed. A Long-Lived Stale Time of 0
+// does not count (RFC 9494 Section 4.2).
+func TestFSMHandlerEstablished_NewConnection(t *testing.T) {
+	tests := []struct {
+		name string
+		caps []bgp.ParameterCapabilityInterface
+		ends bool
+	}{
+		{"graceful restart", []bgp.ParameterCapabilityInterface{
+			bgp.NewCapGracefulRestart(false, false, 120, []*bgp.CapGracefulRestartTuple{
+				bgp.NewCapGracefulRestartTuple(bgp.RF_IPv4_UC, true),
+			}),
+		}, true},
+		{"long-lived graceful restart only", []bgp.ParameterCapabilityInterface{
+			bgp.NewCapGracefulRestart(false, false, 0, nil),
+			bgp.NewCapLongLivedGracefulRestart([]*bgp.CapLongLivedGracefulRestartTuple{
+				bgp.NewCapLongLivedGracefulRestartTuple(bgp.RF_IPv4_UC, true, 3600),
+			}),
+		}, true},
+		{"no family in the capability", []bgp.ParameterCapabilityInterface{
+			bgp.NewCapGracefulRestart(false, false, 120, nil),
+		}, false},
+		// What FRR sends in its default helper-only mode: the Graceful
+		// Restart Capability with no tuple, and the Long-Lived Graceful
+		// Restart Capability with a Long-Lived Stale Time of 0.
+		{"long-lived stale time zero", []bgp.ParameterCapabilityInterface{
+			bgp.NewCapGracefulRestart(false, false, 120, nil),
+			bgp.NewCapLongLivedGracefulRestart([]*bgp.CapLongLivedGracefulRestartTuple{
+				bgp.NewCapLongLivedGracefulRestartTuple(bgp.RF_IPv4_UC, true, 0),
+				bgp.NewCapLongLivedGracefulRestartTuple(bgp.RF_IPv6_UC, true, 0),
+			}),
+		}, false},
+		{"no graceful restart", nil, false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			p, h, m := grFirstSession(t)
+			p.fsm.recvOpen = grOpen(t, tt.caps...)
+			p.fsm.stateChange(bgp.BGP_FSM_ESTABLISHED, newfsmStateReason(fsmOpenMsgNegotiated, nil, nil))
+
+			type result struct {
+				state  bgp.FSMState
+				reason *fsmStateReason
+			}
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			ch := make(chan result, 1)
+			go func() {
+				state, reason := h.established(ctx)
+				ch <- result{state, reason}
+			}()
+
+			conn, remote := net.Pipe()
+			t.Cleanup(func() { remote.Close() })
+			p.fsm.connCh <- conn
+
+			if !tt.ends {
+				// The new connection is closed, and the session stays.
+				remote.SetReadDeadline(time.Now().Add(5 * time.Second))
+				_, err := remote.Read(make([]byte, 1))
+				require.ErrorIs(t, err, io.EOF)
+				require.Never(t, func() bool { return len(ch) > 0 }, 100*time.Millisecond, 10*time.Millisecond)
+				cancel()
+				<-ch
+				return
+			}
+
+			var r result
+			select {
+			case r = <-ch:
+			case <-time.After(5 * time.Second):
+				t.Fatal("established() did not return")
+			}
+			assert.Equal(t, bgp.BGP_FSM_ACTIVE, r.state)
+			assert.Equal(t, fsmNewConnection, r.reason.Type)
+			// active() takes the new connection.
+			select {
+			case c := <-p.fsm.connCh:
+				assert.Equal(t, conn, c)
+			default:
+				t.Fatal("the new connection is not passed to active()")
+			}
+			// The old connection is closed without a NOTIFICATION.
+			_, err := m.Write([]byte{0})
+			assert.ErrorIs(t, err, io.ErrClosedPipe)
+			for _, b := range m.GetSentMessages() {
+				msg, err := bgp.ParseBGPMessage(b)
+				require.NoError(t, err)
+				assert.NotEqual(t, uint8(bgp.BGP_MSG_NOTIFICATION), msg.Header.Type)
+			}
+		})
+	}
+}
+
+// A NOTIFICATION that Established sends for an operation or an admin state
+// change. When the N bit was exchanged, the NOTIFICATION is a Hard Reset
+// (RFC 8538 Section 5.1), and its data is the original NOTIFICATION:
+// ErrCode, Subcode and Data (RFC 8538 Section 3.1).
+func TestFSMHandlerEstablished_SentNotification(t *testing.T) {
+	communication := newAdministrativeCommunication("maintenance")
+	adminDown := func(f *fsm) { f.adminStateCh <- adminStateOperation{adminStateDown, communication} }
+	prefixLimit := func(f *fsm) { f.adminStateCh <- adminStateOperation{adminStatePfxCt, nil} }
+	reset := func(f *fsm) { f.resetCh <- communication }
+	bfdDown := func(f *fsm) {
+		f.notification <- bgp.NewBGPNotificationMessage(bgp.BGP_ERROR_CEASE, bgp.BGP_ERROR_SUB_BFD_DOWN, nil)
+	}
+	tests := []struct {
+		name         string
+		send         func(*fsm)
+		reason       fsmStateReasonType
+		notification bool
+		sentSubcode  uint8
+		sentData     []byte
+	}{
+		{"admin down", adminDown, fsmAdminDown, false, bgp.BGP_ERROR_SUB_ADMINISTRATIVE_SHUTDOWN, communication},
+		{"prefix limit", prefixLimit, fsmAdminDown, false, bgp.BGP_ERROR_SUB_MAXIMUM_NUMBER_OF_PREFIXES_REACHED, nil},
+		{"reset", reset, fsmAdminReset, false, bgp.BGP_ERROR_SUB_ADMINISTRATIVE_RESET, communication},
+		{"bfd down", bfdDown, fsmNotificationSent, false, bgp.BGP_ERROR_SUB_BFD_DOWN, nil},
+		{
+			"admin down with N bit", adminDown, fsmAdminDown,
+			true, bgp.BGP_ERROR_SUB_HARD_RESET,
+			append([]byte{bgp.BGP_ERROR_CEASE, bgp.BGP_ERROR_SUB_ADMINISTRATIVE_SHUTDOWN}, communication...),
+		},
+		{
+			"prefix limit with N bit", prefixLimit, fsmAdminDown,
+			true, bgp.BGP_ERROR_SUB_HARD_RESET,
+			[]byte{bgp.BGP_ERROR_CEASE, bgp.BGP_ERROR_SUB_MAXIMUM_NUMBER_OF_PREFIXES_REACHED},
+		},
+		{
+			"reset with N bit", reset, fsmAdminReset,
+			true, bgp.BGP_ERROR_SUB_HARD_RESET,
+			append([]byte{bgp.BGP_ERROR_CEASE, bgp.BGP_ERROR_SUB_ADMINISTRATIVE_RESET}, communication...),
+		},
+		{
+			"bfd down with N bit", bfdDown, fsmNotificationSent,
+			true, bgp.BGP_ERROR_SUB_HARD_RESET,
+			[]byte{bgp.BGP_ERROR_CEASE, bgp.BGP_ERROR_SUB_BFD_DOWN},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			p, h, m := grFirstSession(t)
+			p.fsm.recvOpen = grOpen(t,
+				bgp.NewCapGracefulRestart(false, tt.notification, 120, []*bgp.CapGracefulRestartTuple{
+					bgp.NewCapGracefulRestartTuple(bgp.RF_IPv4_UC, true),
+				}))
+			p.fsm.stateChange(bgp.BGP_FSM_ESTABLISHED, newfsmStateReason(fsmOpenMsgNegotiated, nil, nil))
+
+			type result struct {
+				state  bgp.FSMState
+				reason *fsmStateReason
+			}
+			ch := make(chan result, 1)
+			go func() {
+				state, reason := h.established(t.Context())
+				ch <- result{state, reason}
+			}()
+			tt.send(p.fsm)
+
+			var r result
+			select {
+			case r = <-ch:
+			case <-time.After(5 * time.Second):
+				t.Fatal("established() did not return")
+			}
+			assert.Equal(t, bgp.BGP_FSM_IDLE, r.state)
+			assert.Equal(t, tt.reason, r.reason.Type)
+			require.NotNil(t, r.reason.BGPNotification)
+			assert.Equal(t, uint8(bgp.BGP_ERROR_CEASE), r.reason.BGPNotification.ErrorCode)
+			assert.Equal(t, tt.sentSubcode, r.reason.BGPNotification.ErrorSubcode)
+
+			msg := sentMessage(t, m, 0)
+			require.Equal(t, uint8(bgp.BGP_MSG_NOTIFICATION), msg.Header.Type)
+			body := msg.Body.(*bgp.BGPNotification)
+			assert.Equal(t, uint8(bgp.BGP_ERROR_CEASE), body.ErrorCode)
+			assert.Equal(t, tt.sentSubcode, body.ErrorSubcode)
+			assert.Equal(t, tt.sentData, body.Data)
+		})
+	}
+}
+
+// RFC 4271 Section 8.2.2 has no ConnectRetryTimer in OpenConfirm:
+// connectLoop() does not dial while the FSM is in OpenConfirm, and dials
+// once the FSM is back in Active.
+func TestConnectLoopWaitsInOpenConfirm(t *testing.T) {
+	l, err := (&net.ListenConfig{}).Listen(t.Context(), "tcp4", "127.0.0.1:0")
+	require.NoError(t, err)
+	t.Cleanup(func() { l.Close() })
+	accepted := make(chan net.Conn, 1)
+	go func() {
+		if c, err := l.Accept(); err == nil {
+			accepted <- c
+		}
+	}()
+
+	p, h := makePeerAndHandler(NewMockConnection())
+	t.Cleanup(func() { cleanPeerAndHandler(p, h) })
+	p.fsm.lock.Lock()
+	conf := p.fsm.pConf.ReadCopy()
+	conf.State.NeighborAddress = netip.MustParseAddr("127.0.0.1")
+	conf.Transport.Config.RemotePort = uint16(l.Addr().(*net.TCPAddr).Port)
+	conf.Transport.Config.LocalAddress = netip.MustParseAddr("127.0.0.1")
+	p.fsm.pConf.Update(&conf)
+	p.fsm.lock.Unlock()
+	p.fsm.state.Store(bgp.BGP_FSM_OPENCONFIRM)
+
+	done := make(chan net.Conn, 1)
+	go func() { done <- h.connectLoop(t.Context(), 0) }()
+	select {
+	case c := <-accepted:
+		c.Close()
+		t.Fatal("the connect loop dialed in OpenConfirm")
+	case <-done:
+		t.Fatal("the connect loop returned in OpenConfirm")
+	case <-time.After(500 * time.Millisecond):
+	}
+
+	p.fsm.state.Store(bgp.BGP_FSM_ACTIVE)
+	select {
+	case conn := <-done:
+		require.NotNil(t, conn)
+		conn.Close()
+	case <-time.After(5 * time.Second):
+		t.Fatal("the connect loop did not dial after the FSM went back to Active")
+	}
+	if c := <-accepted; c != nil {
+		c.Close()
 	}
 }

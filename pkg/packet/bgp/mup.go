@@ -265,10 +265,20 @@ func (n *MUPNLRI) decodeFromBytes(data []byte, options ...*MarshallingOption) er
 	}
 	r, err := getMUPRouteType(n.ArchitectureType, n.RouteType)
 	if err != nil {
-		return err
+		// draft-ietf-bess-mup-safi-01 Section 3.1: "Any other Route
+		// Types MUST be silently ignored upon a receipt if a BGP
+		// speaker supports only 3gpp-5G architecture type."
+		return &unknownRouteTypeError{msg: err.Error(), len: 4 + int(n.Length)}
 	}
 	n.RouteTypeData = r
-	return n.RouteTypeData.DecodeFromBytes(data[:n.Length], n.Afi)
+	if err := n.RouteTypeData.DecodeFromBytes(data[:n.Length], n.Afi); err != nil {
+		return err
+	}
+	// Serialize writes n.Length back, so the route must use all of it.
+	if n.RouteTypeData.Len() != int(n.Length) {
+		return NewMessageError(BGP_ERROR_UPDATE_MESSAGE_ERROR, BGP_ERROR_SUB_MALFORMED_ATTRIBUTE_LIST, nil, fmt.Sprintf("MUP route type %d length %d does not match its content", n.RouteType, n.Length))
+	}
+	return nil
 }
 
 func (n *MUPNLRI) Serialize(options ...*MarshallingOption) ([]byte, error) {
@@ -425,7 +435,12 @@ func (r *MUPInterworkSegmentDiscoveryRoute) DecodeFromBytes(data []byte, afi uin
 	if !ok {
 		return NewMessageError(BGP_ERROR_UPDATE_MESSAGE_ERROR, BGP_ERROR_SUB_MALFORMED_ATTRIBUTE_LIST, nil, fmt.Sprintf("Invalid Prefix: %x", data[p:]))
 	}
-	r.Prefix = netip.PrefixFrom(addr, bits)
+	// draft-ietf-bess-mup-safi-01 Section 3.1.1: "For the purpose of BGP
+	// route key processing, only the RD, Prefix Length and Prefix are
+	// considered to be part of the prefix in the NLRI." The last octet of
+	// the Prefix field carries the bits that the prefix length does not
+	// cover, so clear them to get that key.
+	r.Prefix = netip.PrefixFrom(addr, bits).Masked()
 	if r.Prefix.Bits() == -1 {
 		return NewMessageError(BGP_ERROR_UPDATE_MESSAGE_ERROR, BGP_ERROR_SUB_MALFORMED_ATTRIBUTE_LIST, nil, fmt.Sprintf("Invalid Prefix: %s", r.Prefix))
 	}
@@ -645,7 +660,10 @@ func (r *MUPType1SessionTransformedRoute) DecodeFromBytes(data []byte, afi uint1
 	if !ok {
 		return malformedAttrListErr(fmt.Sprintf("Invalid Prefix: %x", b))
 	}
-	r.Prefix = netip.PrefixFrom(addr, prefixLength)
+	// As in the Interwork Segment Discovery route, the Prefix is part of
+	// the route key (draft-ietf-bess-mup-safi-01 Section 3.1.3), so the
+	// bits that the prefix length does not cover are cleared.
+	r.Prefix = netip.PrefixFrom(addr, prefixLength).Masked()
 	p += byteLen
 	if len(data) < p+4+1+1 {
 		return malformedAttrListErr("invalid 3GPP 5G specific Type 1 Session Transformed Route length")
@@ -865,7 +883,12 @@ func (r *MUPType2SessionTransformedRoute) DecodeFromBytes(data []byte, afi uint1
 		if !ok {
 			return malformedAttrListErr(fmt.Sprintf("Invalid TEID: %x", data[p:p+l]))
 		}
-		r.TEID = a
+		// draft-ietf-bess-mup-safi-01 Section 3.1.4: "For the purpose of
+		// BGP route key processing, only the RD, Endpoint Address and
+		// Architecture specific Endpoint Identifier are considered to be
+		// part of the prefix in the NLRI." The TEID is teidLen bits, so
+		// clear the bits of its last octet that it does not cover.
+		r.TEID = netip.PrefixFrom(a, teidLen).Masked().Addr()
 		p += l
 	} else {
 		r.TEID = netip.AddrFrom4([4]byte{0, 0, 0, 0})

@@ -126,8 +126,10 @@ func (g *Global) IsConfederation(peerAS uint32) bool {
 	return g.IsConfederationMember(peerAS)
 }
 
+// IsEBGPPeer uses State.PeerAs, the AS of the session, because Config.PeerAs
+// is 0 for a peer whose AS is learned from its OPEN.
 func (n *Neighbor) IsEBGPPeer(g *Global) bool {
-	return n.Config.PeerAs != n.Config.LocalAs
+	return n.State.PeerAs != n.Config.LocalAs
 }
 
 func (n *Neighbor) CreateRfMap() map[bgp.Family]bgp.BGPAddPathMode {
@@ -686,6 +688,7 @@ func NewPeerFromConfigStruct(pconf *Neighbor) *api.Peer {
 		Bfd: &api.BfdPeerConfig{
 			Enabled:                  pconf.Bfd.Config.Enabled,
 			Port:                     uint32(pconf.Bfd.Config.Port),
+			Multihop:                 pconf.Bfd.Config.Multihop,
 			DesiredMinimumTxInterval: pconf.Bfd.Config.DesiredMinimumTxInterval,
 			RequiredMinimumReceive:   pconf.Bfd.Config.RequiredMinimumReceive,
 			DetectionMultiplier:      uint32(pconf.Bfd.Config.DetectionMultiplier),
@@ -860,6 +863,7 @@ func NewPeerGroupFromConfigStruct(pconf *PeerGroup) *api.PeerGroup {
 		Bfd: &api.BfdPeerConfig{
 			Enabled:                  pconf.Bfd.Config.Enabled,
 			Port:                     uint32(pconf.Bfd.Config.Port),
+			Multihop:                 pconf.Bfd.Config.Multihop,
 			DesiredMinimumTxInterval: pconf.Bfd.Config.DesiredMinimumTxInterval,
 			RequiredMinimumReceive:   pconf.Bfd.Config.RequiredMinimumReceive,
 			DetectionMultiplier:      uint32(pconf.Bfd.Config.DetectionMultiplier),

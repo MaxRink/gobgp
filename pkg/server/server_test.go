@@ -19,8 +19,9 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"net"
 	"net/netip"
-	"runtime"
+	"os"
 	"slices"
 	"strconv"
 	"sync"
@@ -32,6 +33,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"go.uber.org/goleak"
 
 	"github.com/osrg/gobgp/v4/api"
 	"github.com/osrg/gobgp/v4/internal/pkg/table"
@@ -207,6 +209,115 @@ func TestWatchBestPathNexthopOnlyChange(t *testing.T) {
 	assert.Equal(t, "2001:db8::2", ev.PathList[0].GetNexthop().String())
 }
 
+func TestStopBgpWithdrawals(t *testing.T) {
+	hardReset := &bgp.BGPNotification{
+		ErrorCode:    bgp.BGP_ERROR_CEASE,
+		ErrorSubcode: bgp.BGP_ERROR_SUB_HARD_RESET,
+		Data:         []byte{bgp.BGP_ERROR_CEASE, bgp.BGP_ERROR_SUB_PEER_DECONFIGURED},
+	}
+	for _, tt := range []struct {
+		name             string
+		allowGR          bool
+		wantNotification *bgp.BGPNotification
+		wantPaths        int
+	}{
+		{"hard reset", false, hardReset, 1},
+		{"graceful restart", true, nil, 3},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx := t.Context()
+			middle := runNewServer(t, 65001, "192.0.2.1", -1)
+			t.Cleanup(func() {
+				select {
+				case <-middle.closeCh:
+				default:
+					middle.Stop()
+				}
+			})
+			servers := []*BgpServer{middle}
+			for i, addr := range []string{"127.0.0.1", "127.0.0.2"} {
+				l, err := net.Listen("tcp4", net.JoinHostPort(addr, "0"))
+				require.NoError(t, err)
+				port := l.Addr().(*net.TCPAddr).Port
+				require.NoError(t, l.Close())
+				neighbor := runNewServer(t, 65002+uint32(i), fmt.Sprintf("192.0.2.%d", i+2), int32(port))
+				t.Cleanup(neighbor.Stop)
+				servers = append(servers, neighbor)
+				configure := func(_ *BgpServer, _ *oc.Global, n *oc.Neighbor) {
+					n.Config.NeighborAddress = netip.MustParseAddr(addr)
+					n.Transport.Config.LocalAddress = n.Config.NeighborAddress
+					n.GracefulRestart.Config = oc.GracefulRestartConfig{Enabled: true, NotificationEnabled: true, RestartTime: 120}
+					n.AfiSafis = []oc.AfiSafi{grAfiSafi(oc.AFI_SAFI_TYPE_IPV4_UNICAST, bgp.RF_IPv4_UC)}
+				}
+				require.NoError(t, peerTwoServers(t, ctx, neighbor, middle, nil, true, configure))
+				require.NoError(t, peerTwoServers(t, ctx, middle, neighbor, nil, false, configure))
+			}
+
+			// Both eBGP peers learn routes from each other through the middle AS.
+			// Either shutdown order can expose an unwanted withdrawal.
+			for i, s := range servers {
+				addWatchTestPath(t, s, fmt.Sprintf("10.%d.0.0/24", i))
+			}
+
+			checkPaths := func(c *assert.CollectT, s *BgpServer, want int) {
+				info, err := s.getRibInfo("", bgp.RF_IPv4_UC)
+				require.NoError(c, err)
+				assert.Equal(c, want, info.NumPath, "%s", s.bgpConfig.Global.Config.RouterId)
+			}
+			require.EventuallyWithT(t, func(c *assert.CollectT) {
+				for _, s := range servers {
+					require.NoError(c, s.ListPeer(ctx, &api.ListPeerRequest{}, func(p *api.Peer) {
+						assert.Equal(c, api.PeerState_SESSION_STATE_ESTABLISHED, p.State.SessionState)
+						assert.True(c, p.GracefulRestart.NotificationEnabled)
+						require.Len(c, p.AfiSafis, 1)
+						gr := p.AfiSafis[0].MpGracefulRestart.State
+						assert.True(c, gr.Enabled)
+						assert.True(c, gr.EndOfRibReceived)
+					}))
+					checkPaths(c, s, 3)
+				}
+			}, 10*time.Second, time.Millisecond)
+
+			// The first event after the initial dump must be the session
+			// going down. Any preceding UPDATE is a spurious withdrawal.
+			var watchers []*watcher
+			for _, neighbor := range servers[1:] {
+				w, err := neighbor.watch(WatchPeer(), watchRecvMessage())
+				require.NoError(t, err)
+				defer w.Stop()
+				watchers = append(watchers, w)
+			}
+			require.NoError(t, middle.StopBgp(ctx, &api.StopBgpRequest{AllowGracefulRestart: tt.allowGR}))
+			for _, w := range watchers {
+				timeout := time.After(5 * time.Second)
+				var event *watchEventPeer
+				for event == nil {
+					select {
+					case ev := <-w.Event():
+						e, ok := ev.(*watchEventPeer)
+						require.True(t, ok, "unexpected message before shutdown: %T", ev)
+						if e.Type == apiutil.PEER_EVENT_STATE {
+							event = e
+						}
+					case <-timeout:
+						t.Fatal("no session shutdown event")
+					}
+				}
+				require.Equal(t, bgp.BGP_FSM_ESTABLISHED, event.OldState)
+				require.NotNil(t, event.StateReason)
+				assert.Equal(t, tt.wantNotification, event.StateReason.BGPNotification)
+				assert.Equal(t, tt.allowGR, event.Graceful)
+				require.EventuallyWithT(t, func(c *assert.CollectT) {
+					checkPaths(c, w.s, tt.wantPaths)
+				}, 5*time.Second, time.Millisecond)
+			}
+			rib, ok := middle.globalRib.GetTable(bgp.RF_IPv4_UC)
+			require.True(t, ok)
+			assert.Equal(t, 1, rib.Info().NumPath, "only the local route should remain")
+		})
+	}
+}
+
 func TestStop(t *testing.T) {
 	assert := assert.New(t)
 	s := NewBgpServer()
@@ -313,6 +424,32 @@ func TestWatcherStopAfterServerStops(t *testing.T) {
 	default:
 		t.Fatal("watcher event channel is not closed")
 	}
+}
+
+// TestWatcherStopDoesNotWaitForTheServerLock checks that stopping a watcher
+// does not need the server lock. handleFSMMessage takes that lock for every
+// message a peer sends, so a Stop that drains the watcher's queue under it
+// stalls every session's receive loop.
+func TestWatcherStopDoesNotWaitForTheServerLock(t *testing.T) {
+	s := runNewServer(t, 1, "1.1.1.1", -1)
+	defer s.StopBgp(context.Background(), &api.StopBgpRequest{})
+
+	w, err := s.watch(WatchPeer())
+	require.NoError(t, err)
+
+	s.shared.mu.RLock()
+	done := make(chan struct{})
+	go func() {
+		w.Stop()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Error("Stop waits for the server lock")
+	}
+	s.shared.mu.RUnlock()
+	<-done
 }
 
 // TestWatchAfterServerStopsReturnsError verifies that watch cannot register a
@@ -1665,7 +1802,6 @@ func TestMonitor(test *testing.T) {
 }
 
 func TestNumGoroutineWithAddDeleteNeighbor(t *testing.T) {
-	assert := assert.New(t)
 	s := NewBgpServer()
 	go s.Serve()
 	err := s.StartBgp(context.Background(), &api.StartBgpRequest{
@@ -1675,13 +1811,11 @@ func TestNumGoroutineWithAddDeleteNeighbor(t *testing.T) {
 			ListenPort: -1,
 		},
 	})
-	assert.NoError(err)
+	require.NoError(t, err)
 	defer s.StopBgp(context.Background(), &api.StopBgpRequest{})
 
-	// wait a few seconds to avoid taking effect from other test cases.
-	time.Sleep(time.Second * 5)
-
-	num := runtime.NumGoroutine()
+	// Ignore existing goroutines, even if they exit while this test runs.
+	baseline := goleak.IgnoreCurrent()
 
 	p := &api.Peer{
 		Conf: &api.PeerConf{
@@ -1694,19 +1828,11 @@ func TestNumGoroutineWithAddDeleteNeighbor(t *testing.T) {
 	}
 
 	err = s.AddPeer(context.Background(), &api.AddPeerRequest{Peer: p})
-	assert.NoError(err)
+	require.NoError(t, err)
 
 	err = s.DeletePeer(context.Background(), &api.DeletePeerRequest{Address: "127.0.0.1"})
-	assert.NoError(err)
-	// wait goroutines to finish (e.g. internal goroutine for
-	// InfiniteChannel)
-	time.Sleep(time.Second * 5)
-	for range 5 {
-		if num == runtime.NumGoroutine() {
-			return
-		}
-	}
-	assert.Equal(num, runtime.NumGoroutine())
+	require.NoError(t, err)
+	goleak.VerifyNone(t, baseline)
 }
 
 func newPeerandInfo(t testing.TB, myAs, as uint32, address string, rib *table.TableManager) *peer {
@@ -1751,6 +1877,16 @@ func process(rib *table.TableManager, l []*table.Path) (*table.Path, *table.Path
 	return news[0], olds[0]
 }
 
+// sendForTest returns what s sends to p for path, the best path of a
+// destination after a change, and records it as sent.
+func sendForTest(s *BgpServer, p *peer, path *table.Path) *table.Path {
+	out := s.outgoingPath(p, path)
+	if out != nil {
+		p.updateRoutes(out)
+	}
+	return out
+}
+
 func TestFilterpathWitheBGP(t *testing.T) {
 	as := uint32(65000)
 	p1As := uint32(65001)
@@ -1767,30 +1903,76 @@ func TestFilterpathWitheBGP(t *testing.T) {
 	path2 := table.NewPath(bgp.RF_IPv4_UC, p2.peerInfo.Load(), bgp.PathNLRI{NLRI: nlri}, false, pa2, time.Now(), false)
 	rib.Update(path2)
 	d := rib.Update(path1)
-	new, old, _ := d[0].GetChanges(table.GLOBAL_RIB_NAME, 0, false, rib.UseMultiplePathsEnabled())
+	new, _, _ := d[0].GetChanges(table.GLOBAL_RIB_NAME, 0, false, rib.UseMultiplePathsEnabled())
 	assert.Equal(t, new, path1)
-	filterpath(p1, new, old)
-	filterpath(p2, new, old)
+	s := NewBgpServer()
+	assert.Nil(t, sendForTest(s, p1, new))
+	assert.NotNil(t, sendForTest(s, p2, new))
 
-	new, old = process(rib, []*table.Path{path1.Clone(true)})
+	new, _ = process(rib, []*table.Path{path1.Clone(true)})
 	assert.Equal(t, new, path2)
 	// p1 and p2 advertized the same prefix and p1's was best. Then p1 withdraw it, so p2 must get withdawal.
-	path := filterpath(p2, new, old)
+	path := sendForTest(s, p2, new)
 	assert.NotNil(t, path)
 	assert.True(t, path.IsWithdraw)
 
 	// p1 should get the new best (from p2)
-	assert.Equal(t, filterpath(p1, new, old), path2)
+	path = sendForTest(s, p1, new)
+	require.NotNil(t, path)
+	assert.False(t, path.IsWithdraw)
+	assert.Equal(t, p2.peerInfo.Load(), path.GetSource())
 
-	new, old = process(rib, []*table.Path{path2.Clone(true)})
+	new, _ = process(rib, []*table.Path{path2.Clone(true)})
 	assert.True(t, new.IsWithdraw)
 	// p2 withdraw so p1 should get withdrawal.
-	path = filterpath(p1, new, old)
+	path = sendForTest(s, p1, new)
 	assert.True(t, path.IsWithdraw)
 
 	// p2 withdraw so p2 should get nothing.
-	path = filterpath(p2, new, old)
+	path = sendForTest(s, p2, new)
 	assert.Nil(t, path)
+}
+
+// Two eBGP peers in different ASes share one router ID. RFC 6286 Section
+// 2.1 says "The BGP Identifier is a 4-octet, unsigned, non-zero integer
+// that should be unique within an AS.", so they are different routers and
+// a path from one of them is sent to the other.
+func TestFilterpathWitheBGPSameRouterID(t *testing.T) {
+	as := uint32(65000)
+	p1As := uint32(65001)
+	p2As := uint32(65002)
+	routerID := netip.MustParseAddr("10.0.0.1")
+	rib := table.NewTableManager(logger, []bgp.Family{bgp.RF_IPv4_UC}, oc.RouteSelectionOptionsConfig{}, oc.UseMultiplePathsConfig{})
+	p1 := newPeerandInfo(t, as, p1As, "192.168.0.1", rib)
+	p2 := newPeerandInfo(t, as, p2As, "192.168.0.2", rib)
+	for _, p := range []*peer{p1, p2} {
+		conf := p.fsm.pConf.ReadCopy()
+		conf.State.RemoteRouterId = routerID
+		p.fsm.pConf.Update(&conf)
+		info := *p.peerInfo.Load()
+		info.ID = routerID
+		p.peerInfo.Store(&info)
+	}
+
+	nlri, _ := bgp.NewIPAddrPrefix(netip.MustParsePrefix("10.10.10.0/24"))
+	pa1 := []bgp.PathAttributeInterface{bgp.NewPathAttributeAsPath([]bgp.AsPathParamInterface{bgp.NewAs4PathParam(2, []uint32{p1As})})}
+	path1 := table.NewPath(bgp.RF_IPv4_UC, p1.peerInfo.Load(), bgp.PathNLRI{NLRI: nlri}, false, pa1, time.Now(), false)
+
+	new, _ := process(rib, []*table.Path{path1})
+	assert.Equal(t, new, path1)
+	s := NewBgpServer()
+	// p1 sent the path, so p1 does not get it back.
+	assert.Nil(t, sendForTest(s, p1, new))
+	// p2 is another router with the same router ID and gets the path.
+	assert.Equal(t, path1, filterpath(p2, new))
+	assert.NotNil(t, sendForTest(s, p2, new))
+
+	new, _ = process(rib, []*table.Path{path1.Clone(true)})
+	assert.True(t, new.IsWithdraw)
+	assert.Nil(t, sendForTest(s, p1, new))
+	path := sendForTest(s, p2, new)
+	assert.NotNil(t, path)
+	assert.True(t, path.IsWithdraw)
 }
 
 func TestFilterpathWithiBGP(t *testing.T) {
@@ -1808,17 +1990,18 @@ func TestFilterpathWithiBGP(t *testing.T) {
 	path1 := table.NewPath(bgp.RF_IPv4_UC, p1.peerInfo.Load(), bgp.PathNLRI{NLRI: nlri}, false, pa1, time.Now(), false)
 	// path2 := table.NewPath(bgp.RF_IPv4_UC, pi2, bgp.PathNLRI{NLRI: nlri}, false, pa2, time.Now(), false)
 
-	new, old := process(rib, []*table.Path{path1})
+	new, _ := process(rib, []*table.Path{path1})
 	assert.Equal(t, new, path1)
-	path := filterpath(p1, new, old)
+	s := NewBgpServer()
+	path := sendForTest(s, p1, new)
 	assert.Nil(t, path)
-	path = filterpath(p2, new, old)
+	path = sendForTest(s, p2, new)
 	assert.Nil(t, path)
 
-	new, old = process(rib, []*table.Path{path1.Clone(true)})
-	path = filterpath(p1, new, old)
+	new, _ = process(rib, []*table.Path{path1.Clone(true)})
+	path = sendForTest(s, p1, new)
 	assert.Nil(t, path)
-	path = filterpath(p2, new, old)
+	path = sendForTest(s, p2, new)
 	assert.Nil(t, path)
 }
 
@@ -1865,44 +2048,46 @@ func TestFilterpathWithWellKnownCommunities(t *testing.T) {
 	plain := newPath(srcAs<<16 | 100)
 
 	// A community that is not one of the three does not filter anything.
-	assert.NotNil(t, filterpath(ebgp, plain, nil))
-	assert.NotNil(t, filterpath(ibgp, plain, nil))
+	assert.NotNil(t, filterpath(ebgp, plain))
+	assert.NotNil(t, filterpath(ibgp, plain))
 
 	// NO_ADVERTISE keeps the route from every peer.
-	assert.Nil(t, filterpath(ebgp, noAdvertise, nil))
-	assert.Nil(t, filterpath(ibgp, noAdvertise, nil))
-	assert.Nil(t, filterpath(confed, noAdvertise, nil))
+	assert.Nil(t, filterpath(ebgp, noAdvertise))
+	assert.Nil(t, filterpath(ibgp, noAdvertise))
+	assert.Nil(t, filterpath(confed, noAdvertise))
 
 	// NO_EXPORT keeps the route inside the confederation: an eBGP peer does
 	// not get it, an iBGP peer and a confederation member do.
-	assert.Nil(t, filterpath(ebgp, noExport, nil))
-	assert.NotNil(t, filterpath(ibgp, noExport, nil))
-	assert.NotNil(t, filterpath(confed, noExport, nil))
+	assert.Nil(t, filterpath(ebgp, noExport))
+	assert.NotNil(t, filterpath(ibgp, noExport))
+	assert.NotNil(t, filterpath(confed, noExport))
 
 	// NO_EXPORT_SUBCONFED keeps the route inside the member AS: no external
 	// peer gets it, a confederation member included.
-	assert.Nil(t, filterpath(ebgp, noExportSubconfed, nil))
-	assert.NotNil(t, filterpath(ibgp, noExportSubconfed, nil))
-	assert.Nil(t, filterpath(confed, noExportSubconfed, nil))
+	assert.Nil(t, filterpath(ebgp, noExportSubconfed))
+	assert.NotNil(t, filterpath(ibgp, noExportSubconfed))
+	assert.Nil(t, filterpath(confed, noExportSubconfed))
 
 	// A route server is transparent and leaves the communities to its clients.
-	assert.NotNil(t, filterpath(rs, noAdvertise, nil))
+	assert.NotNil(t, filterpath(rs, noAdvertise))
 
 	// RFC 1997 defines the communities for received routes: a locally
 	// originated path tagged NO_EXPORT is still sent to an eBGP peer.
 	localNoExport := newPathFrom(&table.PeerInfo{}, uint32(bgp.COMMUNITY_NO_EXPORT))
-	assert.NotNil(t, filterpath(ebgp, localNoExport, nil))
+	assert.NotNil(t, filterpath(ebgp, localNoExport))
 
 	// The server may advertise to a peer that reached ESTABLISHED before its
 	// peerInfo was stored; such a peer is not a confederation member.
 	fresh := newPeerandInfo(t, as, eAs, "192.168.0.6", rib)
 	fresh.peerInfo.Store(nil)
-	assert.Nil(t, filterpath(fresh, noExport, nil))
-	assert.NotNil(t, filterpath(fresh, plain, nil))
+	assert.Nil(t, filterpath(fresh, noExport))
+	assert.NotNil(t, filterpath(fresh, plain))
 
 	// When the new best path cannot be advertised, the path advertised before
 	// is withdrawn explicitly.
-	p := filterpath(ebgp, noExport, plain)
+	s := NewBgpServer()
+	require.NotNil(t, sendForTest(s, ebgp, plain))
+	p := sendForTest(s, ebgp, noExport)
 	require.NotNil(t, p)
 	assert.True(t, p.IsWithdraw)
 }
@@ -2024,6 +2209,7 @@ func TestFilterpathWithRejectPolicy(t *testing.T) {
 	err = p2.policy.AddPolicyAssignment(p2.TableID(), table.POLICY_DIRECTION_EXPORT, policies, table.ROUTE_TYPE_ACCEPT)
 	assert.NoError(t, err)
 
+	srv := NewBgpServer()
 	for _, addCommunity := range []bool{false, true, false, true} {
 		nlri, _ := bgp.NewIPAddrPrefix(netip.MustParsePrefix("10.10.10.0/24"))
 		pa1 := []bgp.PathAttributeInterface{bgp.NewPathAttributeAsPath([]bgp.AsPathParamInterface{bgp.NewAs4PathParam(2, []uint32{1})}), bgp.NewPathAttributeLocalPref(200)}
@@ -2031,10 +2217,9 @@ func TestFilterpathWithRejectPolicy(t *testing.T) {
 			pa1 = append(pa1, bgp.NewPathAttributeCommunities([]uint32{100<<16 | 100}))
 		}
 		path1 := table.NewPath(bgp.RF_IPv4_UC, p1.peerInfo.Load(), bgp.PathNLRI{NLRI: nlri}, false, pa1, time.Now(), false)
-		new, old := process(rib2, []*table.Path{path1})
+		new, _ := process(rib2, []*table.Path{path1})
 		assert.Equal(t, new, path1)
-		s := NewBgpServer()
-		path2 := s.filterpath(p2, new, old)
+		path2 := sendForTest(srv, p2, new)
 		if addCommunity {
 			assert.True(t, path2.IsWithdraw)
 		} else {
@@ -3771,6 +3956,188 @@ func TestAddDeletePath(t *testing.T) {
 	assert.NotEqual(t, u, r[0].UUID)
 }
 
+// Deleting an API path must remove its destination from the global RIB.
+// The withdrawal does not go through an Adj-RIB-In, and the local path ID of
+// the path used to stay allocated, which kept the empty destination.
+func TestDeletePathRemovesDestination(t *testing.T) {
+	s := runNewServer(t, 1, "1.1.1.1", -1)
+	defer s.StopBgp(context.Background(), &api.StopBgpRequest{})
+
+	family := bgp.RF_IPv4_UC
+	path := mustApi2apiutilPath(&api.Path{
+		Family: &api.Family{Afi: api.Family_AFI_IP, Safi: api.Family_SAFI_UNICAST},
+		Nlri: &api.NLRI{Nlri: &api.NLRI_Prefix{Prefix: &api.IPAddressPrefix{
+			Prefix:    "10.0.0.0",
+			PrefixLen: 24,
+		}}},
+		Pattrs: []*api.Attribute{
+			{Attr: &api.Attribute_Origin{Origin: &api.OriginAttribute{Origin: 0}}},
+			{Attr: &api.Attribute_NextHop{NextHop: &api.NextHopAttribute{NextHop: "10.0.0.1"}}},
+		},
+	})
+	numDestinations := func() int {
+		tbl, ok := s.globalRib.GetTable(family)
+		require.True(t, ok)
+		return len(tbl.GetDestinations())
+	}
+
+	for _, tc := range []struct {
+		name string
+		req  func(id uuid.UUID) apiutil.DeletePathRequest
+	}{
+		{"paths", func(uuid.UUID) apiutil.DeletePathRequest {
+			return apiutil.DeletePathRequest{Paths: []*apiutil.Path{path}}
+		}},
+		{"uuid", func(id uuid.UUID) apiutil.DeletePathRequest {
+			return apiutil.DeletePathRequest{UUIDs: []uuid.UUID{id}}
+		}},
+		{"all", func(uuid.UUID) apiutil.DeletePathRequest {
+			return apiutil.DeletePathRequest{DeleteAll: true}
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r, err := s.AddPath(apiutil.AddPathRequest{Paths: []*apiutil.Path{path}})
+			require.NoError(t, err)
+			require.Equal(t, 1, numDestinations())
+			require.NoError(t, s.DeletePath(tc.req(r[0].UUID)))
+			assert.Equal(t, 0, numDestinations())
+		})
+	}
+}
+
+// A path that import policy rejects stays in the Adj-RIB-In with the local
+// path ID it had in the global RIB, and that ID is given to the next path.
+// When a later soft reset accepts the rejected path again, it must get a new
+// ID: two paths for one prefix must not share an ID.
+func TestSoftResetInReturningPathGetsNewLocalID(t *testing.T) {
+	const localAS = uint32(65000)
+	family := bgp.RF_IPv4_UC
+	families := []bgp.Family{family}
+	ctx := context.Background()
+	s := NewBgpServer()
+	go s.Serve()
+	require.NoError(t, s.StartBgp(ctx, &api.StartBgpRequest{Global: &api.Global{
+		Asn: localAS, RouterId: "192.0.2.254", ListenPort: -1,
+	}}))
+	t.Cleanup(s.Stop)
+
+	nlri, err := bgp.NewIPAddrPrefix(netip.MustParsePrefix("10.0.0.0/24"))
+	require.NoError(t, err)
+	addPeer := func(as uint32, addr string) *peer {
+		p := newPeerandInfo(t, localAS, as, addr, s.globalRib)
+		p.policy = s.policy
+		p.fsm.state.Store(bgp.BGP_FSM_ESTABLISHED)
+		require.NoError(t, s.mgmtOperation(func() error {
+			s.neighborMap[netip.MustParseAddr(addr)] = p
+			return nil
+		}, true))
+		t.Cleanup(func() {
+			require.NoError(t, s.mgmtOperation(func() error {
+				delete(s.neighborMap, netip.MustParseAddr(addr))
+				return nil
+			}, false))
+			cleanInfiniteChannel(p.fsm.outgoingCh)
+		})
+		return p
+	}
+	advertise := func(p *peer, as uint32, addr string) {
+		nexthop, err := bgp.NewPathAttributeNextHop(netip.MustParseAddr(addr))
+		require.NoError(t, err)
+		attrs := []bgp.PathAttributeInterface{
+			bgp.NewPathAttributeOrigin(bgp.BGP_ORIGIN_ATTR_TYPE_IGP),
+			bgp.NewPathAttributeAsPath([]bgp.AsPathParamInterface{
+				bgp.NewAs4PathParam(bgp.BGP_ASPATH_ATTR_TYPE_SEQ, []uint32{as}),
+			}),
+			nexthop,
+		}
+		s.handleFSMMessage(p, &fsmMsg{
+			MsgType:   fsmMsgBGPMessage,
+			MsgData:   bgp.NewBGPUpdateMessage(nil, attrs, []bgp.PathNLRI{{NLRI: nlri}}),
+			timestamp: time.Now(),
+		})
+	}
+	// localIDs returns the local path ID of each path in the global RIB,
+	// keyed by the neighbor address.
+	localIDs := func() map[string]uint32 {
+		ids := map[string]uint32{}
+		require.NoError(t, s.mgmtOperation(func() error {
+			for _, p := range s.globalRib.GetPathList(table.GLOBAL_RIB_NAME, 0, families) {
+				ids[p.GetSource().Address.String()] = p.LocalID()
+			}
+			return nil
+		}, true))
+		return ids
+	}
+	softResetIn := func() {
+		require.NoError(t, s.ResetPeer(ctx, &api.ResetPeerRequest{
+			Soft: true, Direction: api.ResetPeerRequest_DIRECTION_IN,
+		}))
+	}
+
+	const addrA, addrB, addrC = "192.0.2.1", "192.0.2.2", "192.0.2.3"
+	a, b := addPeer(65001, addrA), addPeer(65002, addrB)
+	advertise(a, 65001, addrA)
+	advertise(b, 65002, addrB)
+	ids := localIDs()
+	require.Len(t, ids, 2)
+	idA := ids[addrA]
+	require.NotZero(t, idA)
+
+	// Reject the path from A with a global import policy.
+	ns, err := table.NewNeighborSet(oc.NeighborSet{
+		NeighborSetName: "a", NeighborInfoList: []string{addrA},
+	})
+	require.NoError(t, err)
+	policy, err := table.NewPolicy(oc.PolicyDefinition{
+		Name: "reject-a",
+		Statements: []oc.Statement{{
+			Name: "reject-a",
+			Conditions: oc.Conditions{MatchNeighborSet: oc.MatchNeighborSet{
+				NeighborSet: "a",
+			}},
+			Actions: oc.Actions{RouteDisposition: oc.ROUTE_DISPOSITION_REJECT_ROUTE},
+		}},
+	})
+	require.NoError(t, err)
+	require.NoError(t, s.mgmtOperation(func() error {
+		if err := s.policy.AddDefinedSet(ns, false); err != nil {
+			return err
+		}
+		if err := s.policy.AddPolicy(policy, false); err != nil {
+			return err
+		}
+		return s.policy.AddPolicyAssignment(table.GLOBAL_RIB_NAME, table.POLICY_DIRECTION_IMPORT,
+			[]*oc.PolicyDefinition{{Name: "reject-a"}}, table.ROUTE_TYPE_ACCEPT)
+	}, true))
+	softResetIn()
+	ids = localIDs()
+	require.Len(t, ids, 1)
+	require.Contains(t, ids, addrB)
+
+	// C takes the ID that A held.
+	c := addPeer(65003, addrC)
+	advertise(c, 65003, addrC)
+	ids = localIDs()
+	require.Len(t, ids, 2)
+	require.Equal(t, idA, ids[addrC], "the released ID is used again")
+
+	// Accept A again. Its Adj-RIB-In entry still carries idA.
+	require.NoError(t, s.mgmtOperation(func() error {
+		return s.policy.DeletePolicyAssignment(table.GLOBAL_RIB_NAME, table.POLICY_DIRECTION_IMPORT,
+			[]*oc.PolicyDefinition{{Name: "reject-a"}}, false)
+	}, true))
+	softResetIn()
+	ids = localIDs()
+	require.Len(t, ids, 3)
+	seen := map[uint32]string{}
+	for addr, id := range ids {
+		require.NotZero(t, id)
+		other, dup := seen[id]
+		require.False(t, dup, "%s and %s share local path ID %d", addr, other, id)
+		seen[id] = addr
+	}
+}
+
 func TestDeleteNonExistingVrf(t *testing.T) {
 	s := runNewServer(t, 1, "1.1.1.1", 10179)
 	defer s.StopBgp(context.Background(), &api.StopBgpRequest{})
@@ -5094,6 +5461,126 @@ func TestDeferralTimerStoppedOnSessionDown(t *testing.T) {
 	}, 5*time.Second, 10*time.Millisecond)
 }
 
+// The outgoing connection manager sent its OPEN, but the session is
+// established on the incoming connection first. The manager used to keep
+// running: it connected again and again while the session was established.
+// Now its connection is closed with Cease/Connection Collision Resolution.
+func TestOutgoingConnClosedOnEstablished(t *testing.T) {
+	const (
+		asn      = 65001
+		peerAddr = "127.0.0.1"
+	)
+
+	s := startServerForRTCPeer(t, asn)
+
+	l, err := net.Listen("tcp", net.JoinHostPort(peerAddr, "0"))
+	require.NoError(t, err)
+	t.Cleanup(func() { l.Close() })
+
+	neighbor := &oc.Neighbor{
+		Config: oc.NeighborConfig{
+			NeighborAddress: netip.MustParseAddr(peerAddr),
+			PeerAs:          asn,
+		},
+		Transport: oc.Transport{
+			Config: oc.TransportConfig{
+				RemotePort: uint16(l.Addr().(*net.TCPAddr).Port),
+			},
+		},
+	}
+	err = s.AddPeer(context.Background(), &api.AddPeerRequest{
+		Peer: oc.NewPeerFromConfigStruct(neighbor),
+	})
+	require.NoError(t, err)
+	peer := s.neighborMap[netip.MustParseAddr(peerAddr)]
+	require.NotNil(t, peer)
+
+	// The manager connects and sends its OPEN. Do not answer it.
+	out, err := l.Accept()
+	require.NoError(t, err)
+	t.Cleanup(func() { out.Close() })
+	require.Equal(t, uint8(bgp.BGP_MSG_OPEN), readMessage(t, out).Header.Type)
+
+	establishSession(t, s, peer, asn, peerAddr)
+
+	requireCollisionCease(t, readMessage(t, out))
+
+	// The manager does not connect again.
+	require.NoError(t, l.(*net.TCPListener).SetDeadline(time.Now().Add(3*time.Second)))
+	_, err = l.Accept()
+	require.ErrorIs(t, err, os.ErrDeadlineExceeded)
+}
+
+// The peer closes the incoming connection with Cease/Connection Collision
+// Resolution before it sends its OPEN there, and sends its OPEN on our
+// connection instead. The session used to wait in Idle for the idle hold
+// time before it took our connection. Now it leaves Idle at once.
+// https://github.com/osrg/gobgp/issues/3751
+func TestIdleLeftAtOnceWithOutgoingConn(t *testing.T) {
+	const (
+		asn      = 65001
+		peerAddr = "127.0.0.1"
+	)
+
+	s := startServerForRTCPeer(t, asn)
+
+	l, err := net.Listen("tcp", net.JoinHostPort(peerAddr, "0"))
+	require.NoError(t, err)
+	t.Cleanup(func() { l.Close() })
+
+	neighbor := &oc.Neighbor{
+		Config: oc.NeighborConfig{
+			NeighborAddress: netip.MustParseAddr(peerAddr),
+			PeerAs:          asn,
+		},
+		Transport: oc.Transport{
+			Config: oc.TransportConfig{
+				RemotePort: uint16(l.Addr().(*net.TCPAddr).Port),
+			},
+		},
+	}
+	err = s.AddPeer(context.Background(), &api.AddPeerRequest{
+		Peer: oc.NewPeerFromConfigStruct(neighbor),
+	})
+	require.NoError(t, err)
+	peer := s.neighborMap[netip.MustParseAddr(peerAddr)]
+	require.NotNil(t, peer)
+
+	// The manager connects and sends its OPEN. Do not answer it yet.
+	out, err := l.Accept()
+	require.NoError(t, err)
+	t.Cleanup(func() { out.Close() })
+	require.Equal(t, uint8(bgp.BGP_MSG_OPEN), readMessage(t, out).Header.Type)
+
+	// The peer's own connection gets Cease/7 as the first message.
+	in := NewMockConnection()
+	in.SetRemoteAddr(peerAddr)
+	t.Cleanup(func() { in.Close() })
+	w := newPeerStateWaiter(s, api.PeerState_SESSION_STATE_IDLE)
+	peer.fsm.connCh <- in
+	go in.PushBgpMessage(bgp.NewBGPNotificationMessage(bgp.BGP_ERROR_CEASE, bgp.BGP_ERROR_SUB_CONNECTION_COLLISION_RESOLUTION, nil))
+	w.Wait(t, 10*time.Second)
+
+	// The peer's OPEN on our connection is answered at once, not after
+	// the idle hold time (2 seconds here).
+	open, err := bgp.NewBGPOpenMessage(asn, 90, netip.MustParseAddr("10.0.0.1"), nil)
+	require.NoError(t, err)
+	b, err := open.Serialize()
+	require.NoError(t, err)
+	start := time.Now()
+	_, err = out.Write(b)
+	require.NoError(t, err)
+	require.Equal(t, uint8(bgp.BGP_MSG_KEEPALIVE), readMessage(t, out).Header.Type)
+	require.Less(t, time.Since(start), time.Second)
+
+	w = newPeerStateWaiter(s, api.PeerState_SESSION_STATE_ESTABLISHED)
+	b, err = bgp.NewBGPKeepAliveMessage().Serialize()
+	require.NoError(t, err)
+	_, err = out.Write(b)
+	require.NoError(t, err)
+	w.Wait(t, 10*time.Second)
+}
+
 // The deferral timer of a deleted peer does not touch a new peer with the same
 // address. It used to look the peer up by address when it expired, so it
 // ended the RTC EOR wait of the new peer.
@@ -5198,7 +5685,7 @@ func TestRTCImplicitWithdrawForAcceptedPathWillWithdrawVPNPaths(t *testing.T) {
 
 	s1 := runNewServer(t, 1, "1.1.1.1", 22179)
 	defer s1.StopBgp(context.Background(), &api.StopBgpRequest{})
-	s2 := runNewServer(t, 1, "2.2.2.2", 33179)
+	s2 := runNewServer(t, 1, "2.2.2.2", 23179)
 	defer s2.StopBgp(context.Background(), &api.StopBgpRequest{})
 
 	wgEstablished := newPeerStateWaiter(s1, api.PeerState_SESSION_STATE_ESTABLISHED)
@@ -5289,9 +5776,9 @@ func TestRTCImplicitWithdrawForAcceptedPathWillWithdrawVPNPaths(t *testing.T) {
 func TestRTCShouldNotAdvertiseVPNRouteWhenRTCIsNotPassImportPolicies(t *testing.T) {
 	ctx := context.Background()
 
-	s1 := runNewServer(t, 1, "1.1.1.1", 44179)
+	s1 := runNewServer(t, 1, "1.1.1.1", 24179)
 	defer s1.StopBgp(context.Background(), &api.StopBgpRequest{})
-	s2 := runNewServer(t, 1, "2.2.2.2", 55179)
+	s2 := runNewServer(t, 1, "2.2.2.2", 25179)
 	defer s2.StopBgp(context.Background(), &api.StopBgpRequest{})
 
 	wgEstablished := newPeerStateWaiter(s1, api.PeerState_SESSION_STATE_ESTABLISHED)
@@ -5380,9 +5867,9 @@ func TestRTCShouldNotAdvertiseVPNRouteWhenRTCIsNotPassImportPolicies(t *testing.
 func TestRTCShouldNotWithdrawVPNRouteAfterOneRTCWithdraw(t *testing.T) {
 	ctx := context.Background()
 
-	s1 := runNewServer(t, 1, "1.1.1.1", 44179)
+	s1 := runNewServer(t, 1, "1.1.1.1", 24179)
 	defer s1.StopBgp(context.Background(), &api.StopBgpRequest{})
-	s2 := runNewServer(t, 1, "2.2.2.2", 55179)
+	s2 := runNewServer(t, 1, "2.2.2.2", 25179)
 	defer s2.StopBgp(context.Background(), &api.StopBgpRequest{})
 
 	wgEstablished := newPeerStateWaiter(s1, api.PeerState_SESSION_STATE_ESTABLISHED)
@@ -5440,7 +5927,502 @@ func TestRTCShouldNotWithdrawVPNRouteAfterOneRTCWithdraw(t *testing.T) {
 	assert.True(t, assertVpnRouteCountS2AdjIn(1), "VPN path should still be present at s2 adj-in from s1 after one RTC withdraw")
 }
 
-func TestPerPeerPolicyIsRouteServerOnly(t *testing.T) {
+func newPolicyTestServer(t *testing.T) *BgpServer {
+	t.Helper()
+	s := NewBgpServer()
+	go s.Serve()
+	require.NoError(t, s.StartBgp(context.Background(), &api.StartBgpRequest{Global: &api.Global{
+		Asn: 65000, RouterId: "192.0.2.254", ListenPort: -1,
+	}}))
+	t.Cleanup(func() { require.NoError(t, s.StopBgp(context.Background(), &api.StopBgpRequest{})) })
+	return s
+}
+
+func newPolicyTestPath(t *testing.T, source *table.PeerInfo) *table.Path {
+	t.Helper()
+	nlri, err := bgp.NewIPAddrPrefix(netip.MustParsePrefix("203.0.113.0/24"))
+	require.NoError(t, err)
+	nh, err := bgp.NewPathAttributeNextHop(netip.MustParseAddr("192.0.2.1"))
+	require.NoError(t, err)
+	return table.NewPath(bgp.RF_IPv4_UC, source, bgp.PathNLRI{NLRI: nlri}, false,
+		[]bgp.PathAttributeInterface{
+			bgp.NewPathAttributeOrigin(0), nh,
+			bgp.NewPathAttributeAsPath([]bgp.AsPathParamInterface{bgp.NewAs4PathParam(2, []uint32{65100})}),
+		}, time.Now(), false)
+}
+
+func TestPeerPolicyAssignmentIDs(t *testing.T) {
+	s := newPolicyTestServer(t)
+	const addr = "192.0.2.39"
+	ctx := context.Background()
+	require.NoError(t, s.AddPeer(ctx, &api.AddPeerRequest{Peer: &api.Peer{Conf: &api.PeerConf{
+		NeighborAddress: addr, PeerAsn: 65100, AdminDown: true,
+	}}}))
+	path := newPolicyTestPath(t, &table.PeerInfo{})
+	check := func(t *testing.T, dir api.PolicyDirection, id string, accepted bool) {
+		t.Helper()
+		require.NoError(t, s.mgmtOperation(func() error {
+			p := s.neighborMap[netip.MustParseAddr(addr)]
+			policyID, direction := p.importPolicyID, table.POLICY_DIRECTION_IMPORT
+			if dir == api.PolicyDirection_POLICY_DIRECTION_EXPORT {
+				policyID, direction = p.exportPolicyID, table.POLICY_DIRECTION_EXPORT
+			}
+			assert.Equal(t, id, policyID)
+			out := p.policy.ApplyPolicy(policyID, direction, path, nil)
+			if accepted {
+				assert.NotNil(t, out)
+			} else {
+				assert.Nil(t, out)
+			}
+			withdraw := path.Clone(true)
+			assert.Same(t, withdraw, p.policy.ApplyPolicy(policyID, direction, withdraw, nil))
+			return nil
+		}, true))
+	}
+	for _, tc := range []struct {
+		name string
+		dir  api.PolicyDirection
+	}{
+		{"import", api.PolicyDirection_POLICY_DIRECTION_IMPORT},
+		{"export", api.PolicyDirection_POLICY_DIRECTION_EXPORT},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := tc.dir
+			global := &api.PolicyAssignment{Name: "global", Direction: dir, DefaultAction: api.RouteAction_ROUTE_ACTION_REJECT}
+			require.NoError(t, s.SetPolicyAssignment(ctx, &api.SetPolicyAssignmentRequest{Assignment: global}))
+			check(t, dir, table.GLOBAL_RIB_NAME, false)
+			require.Error(t, s.AddPolicyAssignment(ctx, &api.AddPolicyAssignmentRequest{Assignment: &api.PolicyAssignment{
+				Name: addr, Direction: dir, Policies: []*api.Policy{{Name: "missing"}}, DefaultAction: api.RouteAction_ROUTE_ACTION_ACCEPT,
+			}}))
+			check(t, dir, table.GLOBAL_RIB_NAME, false)
+			a := &api.PolicyAssignment{Name: addr, Direction: dir, DefaultAction: api.RouteAction_ROUTE_ACTION_ACCEPT}
+			require.NoError(t, s.SetPolicyAssignment(ctx, &api.SetPolicyAssignmentRequest{Assignment: a}))
+			check(t, dir, addr, true)
+			require.NoError(t, s.SetPolicies(ctx, &api.SetPoliciesRequest{}))
+			check(t, dir, addr, true)
+			global.DefaultAction = api.RouteAction_ROUTE_ACTION_ACCEPT
+			require.NoError(t, s.SetPolicyAssignment(ctx, &api.SetPolicyAssignmentRequest{Assignment: global}))
+			a.DefaultAction = api.RouteAction_ROUTE_ACTION_REJECT
+			require.NoError(t, s.SetPolicyAssignment(ctx, &api.SetPolicyAssignmentRequest{Assignment: a}))
+			check(t, dir, addr, false)
+			// A failed assignment update must not change the cached IDs.
+			a.DefaultAction = api.RouteAction_ROUTE_ACTION_ACCEPT
+			a.Policies = []*api.Policy{{Name: "missing"}}
+			require.Error(t, s.SetPolicyAssignment(ctx, &api.SetPolicyAssignmentRequest{Assignment: a}))
+			check(t, dir, addr, false)
+			a.Policies = nil
+			require.NoError(t, s.DeletePolicyAssignment(ctx, &api.DeletePolicyAssignmentRequest{Assignment: a, All: true}))
+			check(t, dir, table.GLOBAL_RIB_NAME, true)
+			require.NoError(t, s.SetPolicies(ctx, &api.SetPoliciesRequest{}))
+			check(t, dir, table.GLOBAL_RIB_NAME, true)
+		})
+	}
+}
+
+// Exercise both server pipelines while all ordinary peers still share one RIB.
+func TestRegularPeerImportAndExportPolicy(t *testing.T) {
+	s := newPolicyTestServer(t)
+	ctx := context.Background()
+	for _, dir := range []api.PolicyDirection{api.PolicyDirection_POLICY_DIRECTION_IMPORT, api.PolicyDirection_POLICY_DIRECTION_EXPORT} {
+		require.NoError(t, s.SetPolicyAssignment(ctx, &api.SetPolicyAssignmentRequest{Assignment: &api.PolicyAssignment{
+			Name: "global", Direction: dir, DefaultAction: api.RouteAction_ROUTE_ACTION_REJECT,
+		}}))
+	}
+	const sourceAddr, targetAddr = "192.0.2.40", "192.0.2.41"
+	for _, policy := range []*api.Policy{
+		{Name: "regular-import", Statements: []*api.Statement{{Name: "regular-import-stmt", Actions: &api.Actions{
+			RouteAction: api.RouteAction_ROUTE_ACTION_ACCEPT, LocalPref: &api.LocalPrefAction{Value: 150},
+		}}}},
+		{Name: "regular-export", Statements: []*api.Statement{{Name: "regular-export-stmt", Actions: &api.Actions{
+			RouteAction: api.RouteAction_ROUTE_ACTION_ACCEPT, Med: &api.MedAction{Type: api.MedAction_TYPE_REPLACE, Value: 200},
+		}}}},
+	} {
+		require.NoError(t, s.AddPolicy(ctx, &api.AddPolicyRequest{Policy: policy}))
+	}
+	for _, addr := range []string{sourceAddr, targetAddr} {
+		p := &api.Peer{Conf: &api.PeerConf{NeighborAddress: addr, PeerAsn: 65100, AdminDown: true}}
+		if addr == targetAddr {
+			p.Conf.PeerAsn = 65200
+		}
+		require.NoError(t, s.AddPeer(ctx, &api.AddPeerRequest{Peer: p}))
+	}
+	for _, assignment := range []*api.PolicyAssignment{
+		{
+			Name: sourceAddr, Direction: api.PolicyDirection_POLICY_DIRECTION_IMPORT,
+			Policies: []*api.Policy{{Name: "regular-import"}}, DefaultAction: api.RouteAction_ROUTE_ACTION_REJECT,
+		},
+		{
+			Name: targetAddr, Direction: api.PolicyDirection_POLICY_DIRECTION_EXPORT,
+			Policies: []*api.Policy{{Name: "regular-export"}}, DefaultAction: api.RouteAction_ROUTE_ACTION_REJECT,
+		},
+	} {
+		require.NoError(t, s.SetPolicyAssignment(ctx, &api.SetPolicyAssignmentRequest{Assignment: assignment}))
+	}
+	require.NoError(t, s.mgmtOperation(func() error {
+		source, target := s.neighborMap[netip.MustParseAddr(sourceAddr)], s.neighborMap[netip.MustParseAddr(targetAddr)]
+		for _, p := range []*peer{source, target} {
+			conf := p.fsm.pConf.ReadOnly()
+			p.peerInfo.Store(table.NewPeerInfo(&s.bgpConfig.Global, conf, conf.State.PeerAs, 65000,
+				conf.State.NeighborAddress, s.bgpConfig.Global.Config.RouterId,
+				conf.State.NeighborAddress, s.bgpConfig.Global.Config.RouterId))
+			p.fsm.familyMap.Store(map[bgp.Family]bgp.BGPAddPathMode{bgp.RF_IPv4_UC: bgp.BGP_ADD_PATH_NONE})
+			assert.Equal(t, table.GLOBAL_RIB_NAME, p.TableID())
+		}
+		path := newPolicyTestPath(t, source.peerInfo.Load())
+		s.propagateUpdate(source, []*table.Path{path})
+		best := s.globalRib.GetBestPathList(table.GLOBAL_RIB_NAME, 0, []bgp.Family{bgp.RF_IPv4_UC})
+		if !assert.Len(t, best, 1, "source import overrides rejecting global policy") {
+			return nil
+		}
+		lp, err := best[0].GetLocalPref()
+		assert.NoError(t, err)
+		assert.Equal(t, uint32(150), lp, "import policy transforms the route before RIB insertion")
+		out := s.filterpath(target, best[0])
+		if !assert.NotNil(t, out, "destination export overrides global") {
+			return nil
+		}
+		med, err := out.GetMed()
+		assert.NoError(t, err)
+		assert.Equal(t, uint32(200), med, "export policy transforms the advertised route")
+		assert.NoError(t, s.policy.DeletePolicyAssignment(targetAddr, table.POLICY_DIRECTION_EXPORT, nil, true))
+		target.updatePolicyIDs()
+		out = s.filterpath(target, best[0])
+		assert.Nil(t, out, "destination now uses rejecting global export")
+		assert.NoError(t, s.policy.DeletePolicyAssignment(sourceAddr, table.POLICY_DIRECTION_IMPORT, nil, true))
+		source.updatePolicyIDs()
+		s.propagateUpdate(source, []*table.Path{path.Clone(false)})
+		assert.Empty(t, s.globalRib.GetBestPathList(table.GLOBAL_RIB_NAME, 0, []bgp.Family{bgp.RF_IPv4_UC}), "global import rejects the replacement")
+		return nil
+	}, true))
+}
+
+func TestRegularPeerGroupPolicyInheritanceAndReload(t *testing.T) {
+	s := newPolicyTestServer(t)
+	ctx := context.Background()
+	policy := &api.Policy{Name: "group-import", Statements: []*api.Statement{{
+		Name:    "group-import-stmt",
+		Actions: &api.Actions{RouteAction: api.RouteAction_ROUTE_ACTION_ACCEPT},
+	}}}
+	require.NoError(t, s.AddPolicy(ctx, &api.AddPolicyRequest{Policy: policy}))
+	group := &api.PeerGroup{
+		Conf:        &api.PeerGroupConf{PeerGroupName: "customers", PeerAsn: 65100},
+		ApplyPolicy: &api.ApplyPolicy{ImportPolicy: &api.PolicyAssignment{Policies: []*api.Policy{{Name: policy.Name}}}},
+	}
+	require.NoError(t, s.AddPeerGroup(ctx, &api.AddPeerGroupRequest{PeerGroup: group}))
+	const inherits, overrides = "192.0.2.50", "192.0.2.51"
+	for _, addr := range []string{inherits, overrides} {
+		p := &api.Peer{Conf: &api.PeerConf{NeighborAddress: addr, PeerGroup: "customers", AdminDown: true}}
+		if addr == overrides {
+			p.ApplyPolicy = &api.ApplyPolicy{ImportPolicy: &api.PolicyAssignment{
+				Policies: []*api.Policy{{Name: policy.Name}}, DefaultAction: api.RouteAction_ROUTE_ACTION_REJECT,
+			}}
+		}
+		require.NoError(t, s.AddPeer(ctx, &api.AddPeerRequest{Peer: p}))
+	}
+	assignment := func(addr string, dir api.PolicyDirection) *api.PolicyAssignment {
+		t.Helper()
+		var a *api.PolicyAssignment
+		require.NoError(t, s.ListPolicyAssignment(ctx, &api.ListPolicyAssignmentRequest{Name: addr, Direction: dir}, func(p *api.PolicyAssignment) { a = p }))
+		require.NotNil(t, a)
+		require.NoError(t, s.mgmtOperation(func() error {
+			p := s.neighborMap[netip.MustParseAddr(addr)]
+			id := p.importPolicyID
+			if dir == api.PolicyDirection_POLICY_DIRECTION_EXPORT {
+				id = p.exportPolicyID
+			}
+			expected := table.GLOBAL_RIB_NAME
+			if len(a.Policies) != 0 || a.DefaultAction != api.RouteAction_ROUTE_ACTION_UNSPECIFIED {
+				expected = addr
+			}
+			assert.Equal(t, expected, id, "cached ID follows the group's effective assignment")
+			return nil
+		}, true))
+		return a
+	}
+	require.Equal(t, policy.Name, assignment(inherits, api.PolicyDirection_POLICY_DIRECTION_IMPORT).Policies[0].Name)
+	require.Equal(t, api.RouteAction_ROUTE_ACTION_UNSPECIFIED, assignment(inherits, api.PolicyDirection_POLICY_DIRECTION_EXPORT).DefaultAction)
+	// SetPolicies rebuilds definitions while preserving assignments made via
+	// either peer configuration or the assignment API, including unset directions.
+	require.NoError(t, s.SetPolicies(ctx, &api.SetPoliciesRequest{Policies: []*api.Policy{policy}}))
+	require.Equal(t, policy.Name, assignment(inherits, api.PolicyDirection_POLICY_DIRECTION_IMPORT).Policies[0].Name)
+	require.Equal(t, api.RouteAction_ROUTE_ACTION_UNSPECIFIED, assignment(inherits, api.PolicyDirection_POLICY_DIRECTION_EXPORT).DefaultAction)
+	group.ApplyPolicy.ImportPolicy.DefaultAction = api.RouteAction_ROUTE_ACTION_ACCEPT
+	group.ApplyPolicy.ImportPolicy.Policies = nil
+	rsp, err := s.UpdatePeerGroup(ctx, &api.UpdatePeerGroupRequest{PeerGroup: group})
+	require.NoError(t, err)
+	require.True(t, rsp.NeedsSoftResetIn)
+	require.Empty(t, assignment(inherits, api.PolicyDirection_POLICY_DIRECTION_IMPORT).Policies)
+	require.Equal(t, api.RouteAction_ROUTE_ACTION_ACCEPT, assignment(inherits, api.PolicyDirection_POLICY_DIRECTION_IMPORT).DefaultAction)
+	require.Equal(t, policy.Name, assignment(overrides, api.PolicyDirection_POLICY_DIRECTION_IMPORT).Policies[0].Name)
+	require.Equal(t, api.RouteAction_ROUTE_ACTION_REJECT, assignment(overrides, api.PolicyDirection_POLICY_DIRECTION_IMPORT).DefaultAction)
+	// Removing the group assignment restores inheritance from global.
+	group.ApplyPolicy = nil
+	_, err = s.UpdatePeerGroup(ctx, &api.UpdatePeerGroupRequest{PeerGroup: group})
+	require.NoError(t, err)
+	require.Equal(t, api.RouteAction_ROUTE_ACTION_UNSPECIFIED, assignment(inherits, api.PolicyDirection_POLICY_DIRECTION_IMPORT).DefaultAction)
+	// List all assignments also includes ordinary peers.
+	var count int
+	require.NoError(t, s.ListPolicyAssignment(ctx, &api.ListPolicyAssignmentRequest{}, func(*api.PolicyAssignment) { count++ }))
+	require.Equal(t, 6, count)
+	require.NoError(t, s.DeletePeer(ctx, &api.DeletePeerRequest{Address: inherits}))
+	require.NoError(t, s.AddPeer(ctx, &api.AddPeerRequest{Peer: &api.Peer{Conf: &api.PeerConf{NeighborAddress: inherits, PeerAsn: 65100, AdminDown: true}}}))
+	require.Empty(t, assignment(inherits, api.PolicyDirection_POLICY_DIRECTION_IMPORT).Policies)
+}
+
+func TestRegularPeerPolicyReloadMissingPolicy(t *testing.T) {
+	for _, dir := range []table.PolicyDirection{table.POLICY_DIRECTION_IMPORT, table.POLICY_DIRECTION_EXPORT} {
+		t.Run(dir.String(), func(t *testing.T) {
+			s := newPolicyTestServer(t)
+			ctx := context.Background()
+			old := &api.Policy{Name: "old", Statements: []*api.Statement{{
+				Name: "old-stmt", Actions: &api.Actions{RouteAction: api.RouteAction_ROUTE_ACTION_REJECT},
+			}}}
+			valid := &api.Policy{Name: "valid", Statements: []*api.Statement{{
+				Name: "valid-stmt", Actions: &api.Actions{RouteAction: api.RouteAction_ROUTE_ACTION_ACCEPT},
+			}}}
+			require.NoError(t, s.SetPolicies(ctx, &api.SetPoliciesRequest{Policies: []*api.Policy{old, valid}}))
+			const addr = "192.0.2.56"
+			p := &api.Peer{
+				Conf: &api.PeerConf{NeighborAddress: addr, PeerAsn: 65100, AdminDown: true},
+				ApplyPolicy: &api.ApplyPolicy{
+					ImportPolicy: &api.PolicyAssignment{Policies: []*api.Policy{{Name: old.Name}}},
+					ExportPolicy: &api.PolicyAssignment{Policies: []*api.Policy{{Name: valid.Name}}},
+				},
+			}
+			other := table.POLICY_DIRECTION_EXPORT
+			failed := p.ApplyPolicy.ImportPolicy
+			if dir == table.POLICY_DIRECTION_EXPORT {
+				p.ApplyPolicy.ImportPolicy, p.ApplyPolicy.ExportPolicy = p.ApplyPolicy.ExportPolicy, p.ApplyPolicy.ImportPolicy
+				other = table.POLICY_DIRECTION_IMPORT
+			}
+			require.NoError(t, s.AddPeer(ctx, &api.AddPeerRequest{Peer: p}))
+			path := newPolicyTestPath(t, &table.PeerInfo{})
+			check := func(missing bool, name string) {
+				t.Helper()
+				require.NoError(t, s.mgmtOperation(func() error {
+					peer := s.neighborMap[netip.MustParseAddr(addr)]
+					assert.Equal(t, addr, peer.importPolicyID)
+					assert.Equal(t, addr, peer.exportPolicyID)
+					def, policies, err := s.policy.GetPolicyAssignment(addr, dir)
+					assert.NoError(t, err)
+					if missing {
+						assert.Equal(t, table.ROUTE_TYPE_REJECT, def)
+						assert.Empty(t, policies)
+					} else if assert.Len(t, policies, 1) {
+						assert.Equal(t, name, policies[0].Name)
+					}
+					assert.NotNil(t, s.policy.ApplyPolicy(table.GLOBAL_RIB_NAME, dir, path, nil), "global would accept this route")
+					assert.Nil(t, s.policy.ApplyPolicy(addr, dir, path, nil), "the failed direction must not use global")
+					assert.NotNil(t, s.policy.ApplyPolicy(addr, other, path, nil), "the valid direction remains usable")
+					return nil
+				}, true))
+			}
+			check(false, old.Name)
+			renamed := &api.Policy{Name: "renamed", Statements: old.Statements}
+			definitions := &api.SetPoliciesRequest{Policies: []*api.Policy{renamed, valid}}
+			require.NoError(t, s.SetPolicies(ctx, definitions))
+			check(true, "")
+			// Without a neighbor update, a subsequent reload must retain rejection.
+			require.NoError(t, s.SetPolicies(ctx, definitions))
+			check(true, "")
+			failed.Policies = []*api.Policy{{Name: renamed.Name}}
+			_, err := s.UpdatePeer(ctx, &api.UpdatePeerRequest{Peer: p})
+			require.NoError(t, err)
+			check(false, renamed.Name)
+		})
+	}
+}
+
+func TestRegularPeerPolicyAPIDefaultAndReload(t *testing.T) {
+	s := newPolicyTestServer(t)
+	ctx := context.Background()
+	policy := &api.Policy{Name: "transform", Statements: []*api.Statement{{
+		Name: "transform-stmt", Actions: &api.Actions{Med: &api.MedAction{Type: api.MedAction_TYPE_REPLACE, Value: 200}},
+	}}}
+	require.NoError(t, s.AddPolicy(ctx, &api.AddPolicyRequest{Policy: policy}))
+	require.NoError(t, s.SetPolicyAssignment(ctx, &api.SetPolicyAssignmentRequest{Assignment: &api.PolicyAssignment{
+		Name: "global", Direction: api.PolicyDirection_POLICY_DIRECTION_EXPORT, DefaultAction: api.RouteAction_ROUTE_ACTION_REJECT,
+	}}))
+	const addr = "192.0.2.55"
+	require.NoError(t, s.AddPeer(ctx, &api.AddPeerRequest{Peer: &api.Peer{Conf: &api.PeerConf{
+		NeighborAddress: addr, PeerAsn: 65100, AdminDown: true,
+	}}}))
+	check := func(t *testing.T) {
+		t.Helper()
+		path := newPolicyTestPath(t, &table.PeerInfo{})
+		var out *table.Path
+		require.NoError(t, s.mgmtOperation(func() error {
+			p := s.neighborMap[netip.MustParseAddr(addr)]
+			out = p.policy.ApplyPolicy(p.exportPolicyID, table.POLICY_DIRECTION_EXPORT, path, nil)
+			return nil
+		}, true))
+		require.NotNil(t, out)
+		med, err := out.GetMed()
+		require.NoError(t, err)
+		require.Equal(t, uint32(200), med)
+	}
+	for _, tc := range []struct {
+		name   string
+		assign func(*api.PolicyAssignment) error
+	}{
+		{"set", func(a *api.PolicyAssignment) error {
+			return s.SetPolicyAssignment(ctx, &api.SetPolicyAssignmentRequest{Assignment: a})
+		}},
+		{"add", func(a *api.PolicyAssignment) error {
+			return s.AddPolicyAssignment(ctx, &api.AddPolicyAssignmentRequest{Assignment: a})
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			a := &api.PolicyAssignment{Name: addr, Direction: api.PolicyDirection_POLICY_DIRECTION_EXPORT}
+			require.NoError(t, s.DeletePolicyAssignment(ctx, &api.DeletePolicyAssignmentRequest{Assignment: a, All: true}))
+			a.Policies = []*api.Policy{{Name: policy.Name}}
+			require.NoError(t, tc.assign(a))
+			check(t)
+			checkDefault := func() {
+				t.Helper()
+				var assignment *api.PolicyAssignment
+				require.NoError(t, s.ListPolicyAssignment(ctx, &api.ListPolicyAssignmentRequest{
+					Name: addr, Direction: a.Direction,
+				}, func(p *api.PolicyAssignment) { assignment = p }))
+				require.NotNil(t, assignment)
+				require.Equal(t, api.RouteAction_ROUTE_ACTION_UNSPECIFIED, assignment.DefaultAction)
+			}
+			checkDefault()
+			require.NoError(t, s.SetPolicies(ctx, &api.SetPoliciesRequest{Policies: []*api.Policy{policy}}))
+			check(t)
+			checkDefault()
+			// Removing the list restores global policy when no default was explicit.
+			require.NoError(t, s.DeletePolicyAssignment(ctx, &api.DeletePolicyAssignmentRequest{Assignment: a}))
+			require.NoError(t, s.mgmtOperation(func() error {
+				p := s.neighborMap[netip.MustParseAddr(addr)]
+				assert.Equal(t, table.GLOBAL_RIB_NAME, p.exportPolicyID)
+				assert.Nil(t, p.policy.ApplyPolicy(p.exportPolicyID, table.POLICY_DIRECTION_EXPORT, newPolicyTestPath(t, &table.PeerInfo{}), nil))
+				return nil
+			}, true))
+			// An explicit accept remains after the last policy is removed.
+			a.DefaultAction = api.RouteAction_ROUTE_ACTION_ACCEPT
+			require.NoError(t, tc.assign(a))
+			require.NoError(t, s.DeletePolicyAssignment(ctx, &api.DeletePolicyAssignmentRequest{Assignment: a}))
+			require.NoError(t, s.mgmtOperation(func() error {
+				p := s.neighborMap[netip.MustParseAddr(addr)]
+				assert.Equal(t, addr, p.exportPolicyID)
+				assert.NotNil(t, p.policy.ApplyPolicy(p.exportPolicyID, table.POLICY_DIRECTION_EXPORT, newPolicyTestPath(t, &table.PeerInfo{}), nil))
+				return nil
+			}, true))
+			a.DefaultAction = api.RouteAction_ROUTE_ACTION_UNSPECIFIED
+			// An unspecified API default must not replace an existing explicit one.
+			require.NoError(t, s.SetPolicyAssignment(ctx, &api.SetPolicyAssignmentRequest{Assignment: &api.PolicyAssignment{
+				Name: addr, Direction: a.Direction, DefaultAction: api.RouteAction_ROUTE_ACTION_REJECT,
+			}}))
+			require.NoError(t, tc.assign(a))
+			require.NoError(t, s.mgmtOperation(func() error {
+				p := s.neighborMap[netip.MustParseAddr(addr)]
+				assert.Equal(t, addr, p.exportPolicyID)
+				assert.Nil(t, p.policy.ApplyPolicy(p.exportPolicyID, table.POLICY_DIRECTION_EXPORT, newPolicyTestPath(t, &table.PeerInfo{}), nil))
+				return nil
+			}, true))
+		})
+	}
+}
+
+func TestRouteServerPolicyDoesNotInheritGlobal(t *testing.T) {
+	s := newPolicyTestServer(t)
+	ctx := context.Background()
+	require.NoError(t, s.SetPolicyAssignment(ctx, &api.SetPolicyAssignmentRequest{Assignment: &api.PolicyAssignment{
+		Name: "global", Direction: api.PolicyDirection_POLICY_DIRECTION_EXPORT, DefaultAction: api.RouteAction_ROUTE_ACTION_REJECT,
+	}}))
+	const addr = "192.0.2.60"
+	require.NoError(t, s.AddPeer(ctx, &api.AddPeerRequest{Peer: &api.Peer{Conf: &api.PeerConf{
+		NeighborAddress: addr, PeerAsn: 65100, AdminDown: true,
+	}, RouteServer: &api.RouteServer{RouteServerClient: true}}}))
+	check := func(accepted bool) {
+		t.Helper()
+		require.NoError(t, s.mgmtOperation(func() error {
+			p := s.neighborMap[netip.MustParseAddr(addr)]
+			assert.Equal(t, addr, p.TableID())
+			assert.Equal(t, addr, p.importPolicyID)
+			assert.Equal(t, addr, p.exportPolicyID, "RS keeps its own ID even without an assignment")
+			out := p.policy.ApplyPolicy(p.exportPolicyID, table.POLICY_DIRECTION_EXPORT, newPolicyTestPath(t, &table.PeerInfo{}), nil)
+			if accepted {
+				assert.NotNil(t, out)
+			} else {
+				assert.Nil(t, out)
+			}
+			return nil
+		}, true))
+	}
+	check(true)
+	require.NoError(t, s.DeletePolicyAssignment(ctx, &api.DeletePolicyAssignmentRequest{
+		Assignment: &api.PolicyAssignment{Name: addr, Direction: api.PolicyDirection_POLICY_DIRECTION_EXPORT}, All: true,
+	}))
+	check(false)
+	require.NoError(t, s.SetPolicies(ctx, &api.SetPoliciesRequest{}))
+	check(true)
+}
+
+// TestNewPeerTakesConnectionInIdle checks that a peer that was just added
+// takes a connection that arrives while it is still in Idle with an idle
+// hold time of 0. idle() selects between the connection and the expired
+// timer at random, so repeat it.
+func TestNewPeerTakesConnectionInIdle(t *testing.T) {
+	s := newPolicyTestServer(t)
+	addr := netip.MustParseAddr("192.0.2.80")
+	for i := range 200 {
+		m := NewMockConnection()
+		m.SetRemoteAddr(addr.String())
+		var p *peer
+		require.NoError(t, s.mgmtOperation(func() error {
+			// iBGP avoids applying OS-specific eBGP TTL options to the mock socket.
+			if err := s.addNeighbor(&oc.Neighbor{
+				Config:    oc.NeighborConfig{NeighborAddress: addr, PeerAs: 65000},
+				Transport: oc.Transport{Config: oc.TransportConfig{PassiveMode: true}},
+			}); err != nil {
+				return err
+			}
+			p = s.neighborMap[addr]
+			s.passConnToPeer(m)
+			return nil
+		}, true))
+		require.Eventually(t, func() bool { return p.State() >= bgp.BGP_FSM_OPENSENT },
+			5*time.Second, time.Millisecond, "iteration %d: the peer did not reach OpenSent", i)
+		require.NoError(t, s.DeletePeer(context.Background(), &api.DeletePeerRequest{Address: addr.String()}))
+		m.Close()
+	}
+}
+
+func TestDynamicRegularPeerInheritsGroupPolicy(t *testing.T) {
+	s := newPolicyTestServer(t)
+	ctx := context.Background()
+	require.NoError(t, s.AddPeerGroup(ctx, &api.AddPeerGroupRequest{PeerGroup: &api.PeerGroup{
+		// iBGP avoids applying OS-specific eBGP TTL options to the mock socket.
+		Conf:        &api.PeerGroupConf{PeerGroupName: "dynamic", PeerAsn: 65000},
+		ApplyPolicy: &api.ApplyPolicy{ImportPolicy: &api.PolicyAssignment{DefaultAction: api.RouteAction_ROUTE_ACTION_REJECT}},
+	}}))
+	require.NoError(t, s.AddDynamicNeighbor(ctx, &api.AddDynamicNeighborRequest{DynamicNeighbor: &api.DynamicNeighbor{
+		Prefix: "192.0.2.0/24", PeerGroup: "dynamic",
+	}}))
+	m := NewMockConnection()
+	m.SetRemoteAddr("192.0.2.70")
+	t.Cleanup(func() { m.Close() })
+	openSent := newPeerStateWaiter(s, api.PeerState_SESSION_STATE_OPENSENT)
+	require.NoError(t, s.mgmtOperation(func() error {
+		s.passConnToPeer(m)
+		p := s.neighborMap[netip.MustParseAddr("192.0.2.70")]
+		if !assert.NotNil(t, p) {
+			return nil
+		}
+		assert.True(t, p.isDynamicNeighbor())
+		assert.Equal(t, p.ID(), p.importPolicyID)
+		assert.Equal(t, table.GLOBAL_RIB_NAME, p.exportPolicyID)
+		assert.Nil(t, p.policy.ApplyPolicy(p.importPolicyID, table.POLICY_DIRECTION_IMPORT, newPolicyTestPath(t, &table.PeerInfo{}), nil))
+		assert.NotNil(t, p.policy.ApplyPolicy(p.exportPolicyID, table.POLICY_DIRECTION_EXPORT, newPolicyTestPath(t, &table.PeerInfo{}), nil))
+		return nil
+	}, true))
+	// Do not tear down the server while the mock session is still building OPEN.
+	openSent.Wait(t, 5*time.Second)
+}
+
+func TestPerPeerPolicyInUse(t *testing.T) {
 	for _, rs := range []bool{false, true} {
 		name := "non-rs-client"
 		if rs {
@@ -5483,19 +6465,14 @@ func TestPerPeerPolicyIsRouteServerOnly(t *testing.T) {
 			}})
 			assert.NoError(err)
 
-			// A route server client keeps the policy in use. Any other peer
-			// never reads the assignment, so nothing holds the policy.
+			// Both regular and route server peers keep their policies in use.
 			err = s.DeletePolicy(context.Background(), &api.DeletePolicyRequest{
 				Policy:             &api.Policy{Name: "p1"},
 				All:                true,
 				PreserveStatements: true,
 			})
-			if rs {
-				assert.Error(err)
-				assert.Contains(err.Error(), "in use")
-			} else {
-				assert.NoError(err)
-			}
+			assert.Error(err)
+			assert.Contains(err.Error(), "in use")
 		})
 	}
 }
@@ -5669,6 +6646,11 @@ func sentNotification(m *MockConnection) *bgp.BGPNotification {
 // tore it down moments later, which looped forever against peers that destroy
 // their BFD session when BGP goes down.
 // https://github.com/osrg/gobgp/issues/3561
+//
+// The FSM now handles the reset in Active: the peer goes to Idle for
+// idle-hold-time-after-reset, and nothing of the reset is left for the next
+// session.
+// https://github.com/osrg/gobgp/issues/3740
 func TestResetPeerWhileDownDoesNotResetNextSession(t *testing.T) {
 	const (
 		asn      = 65001
@@ -5676,6 +6658,9 @@ func TestResetPeerWhileDownDoesNotResetNextSession(t *testing.T) {
 	)
 
 	s, peer := startServerWithPassivePeer(t, asn, peerAddr)
+	conf := peer.fsm.pConf.ReadCopy()
+	conf.Timers.Config.IdleHoldTimeAfterReset = 1
+	peer.fsm.pConf.Update(&conf)
 	m1 := establishSession(t, s, peer, asn, peerAddr)
 
 	// Bring the session down and wait until the peer settles in ACTIVE.
@@ -5683,21 +6668,25 @@ func TestResetPeerWhileDownDoesNotResetNextSession(t *testing.T) {
 	m1.Close()
 	waitPeerState(t, s, api.PeerState_SESSION_STATE_ACTIVE, 10*time.Second)
 
-	// Reset the peer while it is down.
+	// Reset the peer while it is down. It goes to Idle and back to Active
+	// after idle-hold-time-after-reset.
+	idle := newPeerStateWaiter(s, api.PeerState_SESSION_STATE_IDLE)
 	err := s.ResetPeer(context.Background(), &api.ResetPeerRequest{
 		Address: peerAddr,
 		Soft:    false,
 	})
 	require.NoError(t, err)
-	require.Len(t, peer.fsm.notification, 1)
+	idle.Wait(t, 10*time.Second)
+	waitPeerState(t, s, api.PeerState_SESSION_STATE_ACTIVE, 10*time.Second)
 
 	m2 := establishSession(t, s, peer, asn, peerAddr)
 
-	// The stale reset must not reach the new session: it must stay
+	// The reset must not reach the new session: it must stay
 	// established, with no NOTIFICATION on its connection.
 	require.Never(t, func() bool {
 		return peer.State() != bgp.BGP_FSM_ESTABLISHED || sentNotification(m2) != nil
 	}, time.Second, 10*time.Millisecond)
+	require.Empty(t, peer.fsm.resetCh)
 	require.Empty(t, peer.fsm.notification)
 }
 
@@ -6298,7 +7287,6 @@ func TestPostFilterpathExtendedNexthop(t *testing.T) {
 		{bgp.RF_IPv4_VPN_MC, vpnNLRI, bgp.RF_IPv4_VPN},
 	} {
 		t.Run(tc.family.String(), func(t *testing.T) {
-			s := NewBgpServer()
 			rib := table.NewTableManager(logger, []bgp.Family{tc.family}, oc.RouteSelectionOptionsConfig{}, oc.UseMultiplePathsConfig{})
 			peer := newPeerandInfo(t, 65000, 65001, "2001:db8::2", rib)
 			info := peer.peerInfo.Load()
@@ -6327,14 +7315,374 @@ func TestPostFilterpathExtendedNexthop(t *testing.T) {
 			} {
 				peer.fsm.capMap = c.capMap
 				for _, nh := range v6 {
-					got := s.postFilterpath(peer, newPath(nh))
-					require.NotNil(t, got, c.name)
-					require.Equal(t, !c.v6Sent, got.IsWithdraw, "%s: next hop %s", c.name, nh)
+					require.Equal(t, !c.v6Sent, rejectedByCapabilities(peer, newPath(nh)), "%s: next hop %s", c.name, nh)
 				}
-				got := s.postFilterpath(peer, v4)
-				require.NotNil(t, got, c.name)
-				require.False(t, got.IsWithdraw, "%s: IPv4 next hop", c.name)
+				require.False(t, rejectedByCapabilities(peer, v4), "%s: IPv4 next hop", c.name)
 			}
 		})
 	}
+}
+
+// DisablePeer, EnablePeer and DisablePeer sent back to back must all reach
+// the FSM, and the last one wins. The FSM does not read adminStateCh while
+// it changes state, and the channel had room for one request, so the second
+// DisablePeer was dropped and the peer was left enabled.
+// https://github.com/osrg/gobgp/issues/3789
+func TestAdminStateRequestsBackToBack(t *testing.T) {
+	const (
+		asn      = 65000
+		peerAddr = "10.0.0.1"
+	)
+
+	s, peer := startServerWithPassivePeer(t, asn, peerAddr)
+	establishSession(t, s, peer, asn, peerAddr)
+	ctx := context.Background()
+
+	require.NoError(t, s.DisablePeer(ctx, &api.DisablePeerRequest{Address: peerAddr}))
+	require.NoError(t, s.EnablePeer(ctx, &api.EnablePeerRequest{Address: peerAddr}))
+	require.NoError(t, s.DisablePeer(ctx, &api.DisablePeerRequest{Address: peerAddr}))
+
+	require.Eventually(t, func() bool {
+		return len(peer.fsm.adminStateCh) == 0 && peer.AdminState() == adminStateDown
+	}, 10*time.Second, 10*time.Millisecond)
+}
+
+// When adminStateCh is full, setAdminState returns an error instead of
+// dropping the request silently.
+func TestAdminStateRequestQueueFull(t *testing.T) {
+	const (
+		asn      = 65000
+		peerAddr = "10.0.0.1"
+	)
+
+	s, peer := startServerWithPassivePeer(t, asn, peerAddr)
+	establishSession(t, s, peer, asn, peerAddr)
+
+	// The FSM takes the first request, goes to Idle and then waits for
+	// the server lock, which the management operation holds. So it reads
+	// at most one request while the operation runs.
+	var errs []error
+	err := s.mgmtOperation(func() error {
+		errs = append(errs, s.setAdminState(peerAddr, "", adminStateDown))
+		for range adminStateChLen + 1 {
+			errs = append(errs, s.setAdminState(peerAddr, "", adminStateUp))
+		}
+		return nil
+	}, true)
+	require.NoError(t, err)
+
+	require.NoError(t, errs[0])
+	require.ErrorContains(t, errs[len(errs)-1], "too many admin state requests")
+
+	// The queued requests are applied in order and the last one wins.
+	require.Eventually(t, func() bool {
+		return len(peer.fsm.adminStateCh) == 0 && peer.AdminState() == adminStateUp
+	}, 10*time.Second, 10*time.Millisecond)
+}
+
+func TestWatchPeerEventLocalAddress(t *testing.T) {
+	ctx := context.Background()
+	s1 := runNewServer(t, 1, "1.1.1.1", 10179)
+	defer s1.StopBgp(ctx, &api.StopBgpRequest{})
+	s2 := runNewServer(t, 2, "2.2.2.2", -1)
+	defer s2.StopBgp(ctx, &api.StopBgpRequest{})
+
+	got := make(chan netip.Addr, 1)
+	_ = s1.WatchEvent(ctx, WatchEventMessageCallbacks{
+		OnPeerUpdate: func(e *apiutil.WatchEventMessage_PeerEvent, _ time.Time) {
+			if e == nil || e.Type != apiutil.PEER_EVENT_STATE || e.Peer.State.SessionState != bgp.BGP_FSM_ESTABLISHED {
+				return
+			}
+			select {
+			case got <- e.Peer.Transport.LocalAddress:
+			default:
+			}
+		},
+	}, WatchPeer())
+
+	// No update-source on either side.
+	require.NoError(t, s1.AddPeer(ctx, &api.AddPeerRequest{Peer: &api.Peer{
+		Conf:      &api.PeerConf{NeighborAddress: "127.0.0.1", PeerAsn: 2},
+		Transport: &api.Transport{PassiveMode: true},
+	}}))
+	require.NoError(t, s2.AddPeer(ctx, &api.AddPeerRequest{Peer: &api.Peer{
+		Conf:      &api.PeerConf{NeighborAddress: "127.0.0.1", PeerAsn: 1},
+		Transport: &api.Transport{RemotePort: 10179},
+		Timers: &api.Timers{Config: &api.TimersConfig{
+			ConnectRetry:           1,
+			IdleHoldTimeAfterReset: 1,
+		}},
+	}}))
+
+	var eventAddr netip.Addr
+	select {
+	case eventAddr = <-got:
+	case <-time.After(10 * time.Second):
+		t.Fatal("no Established peer event")
+	}
+
+	var listAddr string
+	require.NoError(t, s1.ListPeer(ctx, &api.ListPeerRequest{}, func(p *api.Peer) {
+		listAddr = p.Transport.LocalAddress
+	}))
+	require.NotEmpty(t, listAddr)
+	assert.False(t, eventAddr.IsUnspecified(), "event LocalAddress is unspecified")
+	assert.Equal(t, listAddr, eventAddr.String())
+}
+
+// A peer in a Member-AS of the local confederation has PeerType external,
+// but RFC 4271 Section 5.1.5 exempts a confederation from the rule that
+// LOCAL_PREF is not sent to an external peer.
+func TestFilterpathConfederationLocalPref(t *testing.T) {
+	const (
+		as    = uint32(65000)
+		eAs   = uint32(65001)
+		srcAs = uint32(65002)
+		lp    = uint32(50)
+	)
+
+	rib := table.NewTableManager(logger, []bgp.Family{bgp.RF_IPv4_UC}, oc.RouteSelectionOptionsConfig{}, oc.UseMultiplePathsConfig{})
+	ebgp := newPeerandInfo(t, as, eAs, "192.168.0.1", rib)
+	confed := newPeerandInfo(t, as, eAs, "192.168.0.2", rib)
+	confedInfo := *confed.peerInfo.Load()
+	confedInfo.Confederation = true
+	confed.peerInfo.Store(&confedInfo)
+	source := newPeerandInfo(t, as, srcAs, "192.168.0.3", rib)
+
+	newPath := func() *table.Path {
+		nlri, err := bgp.NewIPAddrPrefix(netip.MustParsePrefix("10.10.10.0/24"))
+		require.NoError(t, err)
+		return table.NewPath(bgp.RF_IPv4_UC, source.peerInfo.Load(), bgp.PathNLRI{NLRI: nlri}, false, []bgp.PathAttributeInterface{
+			bgp.NewPathAttributeOrigin(bgp.BGP_ORIGIN_ATTR_TYPE_IGP),
+			bgp.NewPathAttributeAsPath([]bgp.AsPathParamInterface{bgp.NewAs4PathParam(bgp.BGP_ASPATH_ATTR_TYPE_SEQ, []uint32{srcAs})}),
+			bgp.NewPathAttributeLocalPref(lp),
+		}, time.Now(), false)
+	}
+
+	s := NewBgpServer()
+	for _, tc := range []struct {
+		name string
+		peer *peer
+		want uint32
+	}{
+		{name: "external", peer: ebgp, want: table.DEFAULT_LOCAL_PREF},
+		{name: "confederation", peer: confed, want: lp},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			sent := s.filterpath(tc.peer, newPath())
+			require.NotNil(t, sent)
+			got, err := sent.GetLocalPref()
+			require.NoError(t, err)
+			assert.Equal(t, tc.want, got)
+		})
+	}
+}
+
+// RFC 4360 Section 2: a community with the T bit set is non-transitive
+// across ASes. It is removed from a route sent to an eBGP peer, but kept
+// for an iBGP peer, a peer in a Member-AS of the local confederation and a
+// route server client.
+func TestFilterpathNonTransitiveExtCommunities(t *testing.T) {
+	const (
+		as    = uint32(65000)
+		eAs   = uint32(65001)
+		srcAs = uint32(65002)
+	)
+
+	rib := table.NewTableManager(logger, []bgp.Family{bgp.RF_IPv4_UC}, oc.RouteSelectionOptionsConfig{}, oc.UseMultiplePathsConfig{})
+	ebgp := newPeerandInfo(t, as, eAs, "192.168.0.1", rib)
+	ibgp := newPeerandInfo(t, as, as, "192.168.0.2", rib)
+	confed := newPeerandInfo(t, as, eAs, "192.168.0.3", rib)
+	confedInfo := *confed.peerInfo.Load()
+	confedInfo.Confederation = true
+	confed.peerInfo.Store(&confedInfo)
+	rs := newPeerandInfo(t, as, eAs, "192.168.0.4", rib)
+	rs.fsm.lock.Lock()
+	rsConf := rs.fsm.pConf.ReadCopy()
+	rsConf.RouteServer.Config.RouteServerClient = true
+	rs.fsm.pConf.Update(&rsConf)
+	rs.fsm.lock.Unlock()
+	source := newPeerandInfo(t, as, srcAs, "192.168.0.5", rib)
+
+	rt := bgp.NewTwoOctetAsSpecificExtended(bgp.EC_SUBTYPE_ROUTE_TARGET, 65002, 100, true)
+	// Type 0x80 has the I bit set but not the T bit, so it is transitive.
+	rate := bgp.NewTrafficRateExtended(65002, 1000)
+	lb := &bgp.LinkBandwidthExtended{AS: 65002, Bandwidth: 125000}
+	ov := bgp.NewValidationExtended(bgp.VALIDATION_STATE_VALID)
+	// Type 0x44 (QoS Marking) has no type of its own in gobgp.
+	unknown := bgp.NewUnknownExtended(0x44, []byte{1, 2, 3, 4, 5, 6, 7})
+	rt6, err := bgp.NewIPv6AddressSpecificExtended(bgp.EC_SUBTYPE_ROUTE_TARGET, netip.MustParseAddr("2001:db8::1"), 100, true)
+	require.NoError(t, err)
+	nt6, err := bgp.NewIPv6AddressSpecificExtended(bgp.EC_SUBTYPE_ROUTE_TARGET, netip.MustParseAddr("2001:db8::2"), 100, false)
+	require.NoError(t, err)
+
+	newPath := func(exts, exts6 []bgp.ExtendedCommunityInterface) *table.Path {
+		nlri, err := bgp.NewIPAddrPrefix(netip.MustParsePrefix("10.10.10.0/24"))
+		require.NoError(t, err)
+		attrs := []bgp.PathAttributeInterface{
+			bgp.NewPathAttributeOrigin(bgp.BGP_ORIGIN_ATTR_TYPE_IGP),
+			bgp.NewPathAttributeAsPath([]bgp.AsPathParamInterface{bgp.NewAs4PathParam(bgp.BGP_ASPATH_ATTR_TYPE_SEQ, []uint32{srcAs})}),
+		}
+		if exts != nil {
+			attrs = append(attrs, bgp.NewPathAttributeExtendedCommunities(exts))
+		}
+		if exts6 != nil {
+			attrs = append(attrs, bgp.NewPathAttributeIP6ExtendedCommunities(exts6))
+		}
+		return table.NewPath(bgp.RF_IPv4_UC, source.peerInfo.Load(), bgp.PathNLRI{NLRI: nlri}, false, attrs, time.Now(), false)
+	}
+
+	exts := []bgp.ExtendedCommunityInterface{rt, lb, rate, ov, unknown}
+	exts6 := []bgp.ExtendedCommunityInterface{nt6, rt6}
+
+	s := NewBgpServer()
+	for _, tc := range []struct {
+		name  string
+		peer  *peer
+		want  []bgp.ExtendedCommunityInterface
+		want6 []bgp.ExtendedCommunityInterface
+	}{
+		{name: "external", peer: ebgp, want: []bgp.ExtendedCommunityInterface{rt, rate}, want6: []bgp.ExtendedCommunityInterface{rt6}},
+		{name: "internal", peer: ibgp, want: exts, want6: exts6},
+		{name: "confederation", peer: confed, want: exts, want6: exts6},
+		{name: "route server client", peer: rs, want: exts, want6: exts6},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			path := newPath(exts, exts6)
+			sent := s.filterpath(tc.peer, path)
+			require.NotNil(t, sent)
+			assert.Equal(t, tc.want, sent.GetExtCommunities())
+			assert.Equal(t, tc.want6, sent.GetIP6ExtCommunities())
+			// The path given to filterpath is not changed.
+			assert.Equal(t, exts, path.GetExtCommunities())
+			assert.Equal(t, exts6, path.GetIP6ExtCommunities())
+		})
+	}
+
+	t.Run("all removed", func(t *testing.T) {
+		sent := s.filterpath(ebgp, newPath([]bgp.ExtendedCommunityInterface{lb, ov}, []bgp.ExtendedCommunityInterface{nt6}))
+		require.NotNil(t, sent)
+		assert.Nil(t, sent.GetExtCommunities())
+		assert.Nil(t, sent.GetIP6ExtCommunities())
+	})
+}
+
+func TestInvalidAddressInAPIRequest(t *testing.T) {
+	s := NewBgpServer()
+	go s.Serve()
+	err := s.StartBgp(context.Background(), &api.StartBgpRequest{
+		Global: &api.Global{
+			Asn:        1,
+			RouterId:   "1.1.1.1",
+			ListenPort: -1,
+		},
+	})
+	require.NoError(t, err)
+	defer s.StopBgp(context.Background(), &api.StopBgpRequest{})
+
+	ctx := context.Background()
+	tests := []struct {
+		name string
+		call func() error
+	}{
+		{"AddBmp", func() error {
+			return s.AddBmp(ctx, &api.AddBmpRequest{Address: "bmp.example", Port: 11019})
+		}},
+		{"DeleteBmp", func() error {
+			return s.DeleteBmp(ctx, &api.DeleteBmpRequest{Address: "bmp.example", Port: 11019})
+		}},
+		{"DeletePeer with a host name", func() error {
+			return s.DeletePeer(ctx, &api.DeletePeerRequest{Address: "peer.example"})
+		}},
+		{"DeletePeer with an unknown interface", func() error {
+			return s.DeletePeer(ctx, &api.DeletePeerRequest{Interface: "no-such-if0"})
+		}},
+		{"DeletePeer with neither an address nor an interface", func() error {
+			return s.DeletePeer(ctx, &api.DeletePeerRequest{})
+		}},
+		{"AddRpki", func() error {
+			return s.AddRpki(ctx, &api.AddRpkiRequest{Address: "rpki.example", Port: 323})
+		}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			done := make(chan error, 1)
+			go func() { done <- tt.call() }()
+			select {
+			case err := <-done:
+				require.Error(t, err)
+			case <-time.After(5 * time.Second):
+				t.Fatal("the request did not return")
+			}
+		})
+	}
+
+	// The server must still work, and ListRpki must not see a host name.
+	_, err = s.GetBgp(ctx, &api.GetBgpRequest{})
+	require.NoError(t, err)
+	err = s.ListRpki(ctx, &api.ListRpkiRequest{}, func(*api.Rpki) {})
+	require.NoError(t, err)
+}
+
+func TestStartBgpInvalidListenAddress(t *testing.T) {
+	s := NewBgpServer()
+	go s.Serve()
+	defer s.Stop()
+
+	err := s.StartBgp(context.Background(), &api.StartBgpRequest{
+		Global: &api.Global{
+			Asn:             1,
+			RouterId:        "1.1.1.1",
+			ListenPort:      -1,
+			ListenAddresses: []string{"listen.example"},
+		},
+	})
+	require.ErrorContains(t, err, "invalid listen address")
+}
+
+func TestWatchUpdateInvalidPeerAddress(t *testing.T) {
+	ev := &watchEventUpdate{Neighbor: &oc.Neighbor{
+		State: oc.NeighborState{NeighborAddress: netip.MustParseAddr("10.0.0.1")},
+	}}
+
+	o := &watchOptions{}
+	WatchUpdate(false, "peer.example", "")(o)
+	WatchPostUpdate(false, "peer.example", "")(o)
+	require.False(t, o.preUpdateFilter(ev))
+	require.False(t, o.postUpdateFilter(ev))
+
+	o = &watchOptions{}
+	WatchUpdate(false, "10.0.0.1", "")(o)
+	WatchPostUpdate(false, "10.0.0.1", "")(o)
+	require.True(t, o.preUpdateFilter(ev))
+	require.True(t, o.postUpdateFilter(ev))
+}
+
+// DeletePeer with only an interface finds the unnumbered peer by its
+// configuration. It does not resolve the interface through netlink, so the
+// peer can be deleted when the interface is gone. The interface used here
+// does not exist.
+func TestDeletePeerByInterface(t *testing.T) {
+	const intf = "gobgp-test0"
+	s, p := startServerWithPassivePeer(t, 65001, "10.0.0.1")
+	require.NoError(t, s.mgmtOperation(func() error {
+		conf := p.fsm.pConf.ReadCopy()
+		conf.Config.NeighborInterface = intf
+		p.fsm.pConf.Update(&conf)
+		return nil
+	}, true))
+
+	ctx := context.Background()
+	countPeers := func() int {
+		n := 0
+		require.NoError(t, s.ListPeer(ctx, &api.ListPeerRequest{}, func(*api.Peer) { n++ }))
+		return n
+	}
+
+	require.Error(t, s.DeletePeer(ctx, &api.DeletePeerRequest{Interface: "gobgp-test1"}))
+	require.Error(t, s.DeletePeer(ctx, &api.DeletePeerRequest{Address: "10.0.0.1", Interface: "gobgp-test1"}))
+	require.Equal(t, 1, countPeers())
+
+	require.NoError(t, s.DeletePeer(ctx, &api.DeletePeerRequest{Interface: intf}))
+	require.Equal(t, 0, countPeers())
 }
