@@ -31,6 +31,7 @@ import (
 	"time"
 
 	"github.com/dgryski/go-farm"
+	"github.com/google/uuid"
 
 	"github.com/osrg/gobgp/v4/pkg/config/oc"
 	"github.com/osrg/gobgp/v4/pkg/packet/bgp"
@@ -89,7 +90,9 @@ func NewBitmap(size int) *Bitmap {
 }
 
 type originInfo struct {
-	nlri       bgp.NLRI
+	nlri bgp.NLRI
+	// nlriString names the destination of nlri for the keys built from
+	// it, such as GetDestLocalKey. See destinationString.
 	nlriString string
 	source     *PeerInfo
 	timestamp  int64
@@ -101,6 +104,9 @@ type originInfo struct {
 	noImplicitWithdraw bool
 	isFromExternal     bool
 	eor                bool
+	// uuid is set only for a path added by AddPath. It is a pointer so that
+	// the other paths need no more memory.
+	uuid *uuid.UUID
 }
 
 type RpkiValidationReasonType string
@@ -195,7 +201,7 @@ func NewPath(family bgp.Family, source *PeerInfo, pathnlri bgp.PathNLRI, isWithd
 	}
 	nlriString := ""
 	if pathnlri.NLRI != nil {
-		nlriString = pathnlri.NLRI.String()
+		nlriString = destinationString(pathnlri.NLRI)
 	}
 	pattrs, nh := extractNexthops(pattrs)
 	return &Path{
@@ -563,6 +569,17 @@ func (path *Path) IsFromExternal() bool {
 
 func (path *Path) SetIsFromExternal(y bool) {
 	path.OriginInfo().isFromExternal = y
+}
+
+// UUID returns the UUID that AddPath gave to the path, or nil. The copies of
+// a path have the same UUID.
+func (path *Path) UUID() *uuid.UUID {
+	return path.OriginInfo().uuid
+}
+
+// SetUUID must be called before the path is added to a table.
+func (path *Path) SetUUID(id uuid.UUID) {
+	path.OriginInfo().uuid = &id
 }
 
 func (path *Path) GetFamily() bgp.Family {
@@ -1582,7 +1599,7 @@ func (v *Vrf) ToGlobalPath(path *Path) error {
 	}
 	// The NLRI now carries the RD, so the string that the destination keys
 	// such as GetDestLocalKey are built from has to follow it.
-	path.OriginInfo().nlriString = path.OriginInfo().nlri.String()
+	path.OriginInfo().nlriString = destinationString(path.OriginInfo().nlri)
 	path.SetExtCommunities(v.ExportRt, false)
 	path.SetNexthop(nh)
 	return nil

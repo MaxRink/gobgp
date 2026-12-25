@@ -18,6 +18,7 @@ package table
 import (
 	"bytes"
 	"encoding/binary"
+	"encoding/hex"
 	"fmt"
 	"iter"
 	"log/slog"
@@ -64,6 +65,21 @@ func addrPrefixOnlySerialize(nlri bgp.NLRI) []byte {
 		}
 	}
 	return []byte(nlri.String())
+}
+
+// destinationString names the destination of nlri as a string that tells
+// apart the destinations the table tells apart, see addrPrefixOnlySerialize.
+// It is the NLRI string, except for BGP-LS: the string omits fields (the
+// OSPF area of a node) that make two NLRIs different destinations, so the
+// serialized NLRI follows it in hex. It stays printable for logs.
+func destinationString(nlri bgp.NLRI) string {
+	s := nlri.String()
+	if ls, ok := nlri.(*bgp.LsAddrPrefix); ok {
+		if serialized, err := ls.Serialize(); err == nil {
+			return s + " " + hex.EncodeToString(serialized)
+		}
+	}
+	return s
 }
 
 func AddrPrefixOnlyCompare(a, b bgp.NLRI) int {
@@ -691,6 +707,9 @@ func (t *Table) update(newPath *Path, selectionOptions oc.RouteSelectionOptionsC
 	// the path it removes, so the two compare equal. A withdrawal that got this
 	// far did remove a path, so it is always a change.
 	u.Changed = newPath.IsWithdraw || oldPath == nil || !newPath.Equal(oldPath)
+	if oldPath != nil && (newPath.IsWithdraw || newPath.OriginInfo() != oldPath.OriginInfo()) {
+		u.Removed = oldPath
+	}
 
 	if mac := evpnMACAddress(nlri); mac != nil {
 		add, remove := routeTargetChanges(dst, newPath, oldPath, macRouteTargetKey)
