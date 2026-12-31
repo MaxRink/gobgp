@@ -345,6 +345,8 @@ func (ocm *outgoingConnManager) run(ch chan<- outgoingConn, delay time.Duration)
 	}
 
 	var conn net.Conn
+	// Only the first connect may start at once; after a failed connection
+	// the retries wait as before.
 	for {
 		switch ocm.state.Load() {
 		case bgp.BGP_FSM_IDLE:
@@ -1269,7 +1271,11 @@ func (h *fsmHandler) active(ctx context.Context) (bgp.FSMState, *fsmStateReason)
 
 	if fsm.outgoingConnMgr == nil || fsm.outgoingConnMgr.ctx.Err() != nil {
 		fsm.logger.Info("starting outgoing connection manager")
-		fsm.outgoingConnMgr = newOutGoingConnManager(ctx, fsm, firstConnectDelay())
+		delay := firstConnectDelay()
+		if fsm.pConf.ReadOnly().Timers.Config.ConnectAtOnce {
+			delay = 0
+		}
+		fsm.outgoingConnMgr = newOutGoingConnManager(ctx, fsm, delay)
 	}
 
 	for {
