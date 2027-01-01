@@ -322,6 +322,28 @@ type outgoingConnManager struct {
 	// it cancels ctx. It is atomic because ctx can also be canceled by its
 	// parent.
 	notif atomic.Pointer[bgp.BGPMessage]
+	// dialing is set while a dial runs and stays set for the connection
+	// that it made: the peer may see this connection already, and with
+	// the lower BGP Identifier keep it when it resolves the collision
+	// (RFC 4271 Section 6.8). opensent() and keepForIdle() do not stop
+	// such a manager. It is cleared when the dial fails or the manager
+	// connects again.
+	dialing atomic.Bool
+	// lostOpenSent gets a value when the connection on which the OPEN
+	// was sent fails before the peer's OPEN arrived on it.
+	lostOpenSent chan struct{}
+	// handedOver is set before the connection goes to outgoingConnCh.
+	handedOver atomic.Bool
+}
+
+// leaveOpenSent goes back to Connect after the connection on which the OPEN
+// was sent failed, and tells openconfirm() (lostOpenSent).
+func (ocm *outgoingConnManager) leaveOpenSent() {
+	ocm.state.Store(bgp.BGP_FSM_CONNECT)
+	select {
+	case ocm.lostOpenSent <- struct{}{}:
+	default:
+	}
 }
 
 // newOutGoingConnManager starts a manager that connects to the peer after
@@ -329,9 +351,10 @@ type outgoingConnManager struct {
 func newOutGoingConnManager(ctx context.Context, fsm *fsm, delay time.Duration) *outgoingConnManager {
 	cctx, cancel := context.WithCancel(ctx)
 	ocm := &outgoingConnManager{
-		ctx:    cctx,
-		cancel: cancel,
-		fsm:    fsm,
+		ctx:          cctx,
+		cancel:       cancel,
+		fsm:          fsm,
+		lostOpenSent: make(chan struct{}, 1),
 	}
 	ocm.state.Store(bgp.BGP_FSM_CONNECT)
 	ocm.wg.Add(1)
@@ -361,7 +384,8 @@ func (ocm *outgoingConnManager) run(ch chan<- outgoingConn, delay time.Duration)
 			// opensent() took the manager over to stop it.
 			return
 		case bgp.BGP_FSM_CONNECT:
-			conn = ocm.fsm.h.connectLoop(ocm.ctx, delay)
+			ocm.dialing.Store(false)
+			conn = ocm.fsm.h.connectLoop(ocm.ctx, delay, &ocm.dialing)
 			// We come back here only when this connection failed, so
 			// the next attempt is a retry.
 			delay = connectRetryDelay(minConnectRetryInterval)
@@ -393,7 +417,7 @@ func (ocm *outgoingConnManager) run(ch chan<- outgoingConn, delay time.Duration)
 			conn.SetWriteDeadline(time.Now().Add(time.Second))
 			if _, err := conn.Write(b); err != nil {
 				conn.Close()
-				ocm.state.Store(bgp.BGP_FSM_CONNECT)
+				ocm.leaveOpenSent()
 				continue
 			}
 			fsm.bgpMessageStateUpdate(bgp.BGP_MSG_OPEN, false)
@@ -412,7 +436,7 @@ func (ocm *outgoingConnManager) run(ch chan<- outgoingConn, delay time.Duration)
 				// sendNotification closes the connection
 				_ = fsm.sendNotification(conn, notif)
 				wg.Wait()
-				ocm.state.Store(bgp.BGP_FSM_CONNECT)
+				ocm.leaveOpenSent()
 				continue
 			case <-ocm.ctx.Done():
 				holdTimer.Stop()
@@ -429,7 +453,7 @@ func (ocm *outgoingConnManager) run(ch chan<- outgoingConn, delay time.Duration)
 				debuglog.Log(fsm.logger, "outgoing connection IO error", slog.Any("reason", debuglog.Lazy(reason)))
 				conn.Close()
 				wg.Wait()
-				ocm.state.Store(bgp.BGP_FSM_CONNECT)
+				ocm.leaveOpenSent()
 				continue
 			case fmsg := <-recvCh:
 				holdTimer.Stop()
@@ -441,10 +465,11 @@ func (ocm *outgoingConnManager) run(ch chan<- outgoingConn, delay time.Duration)
 					} else {
 						conn.Close()
 					}
-					ocm.state.Store(bgp.BGP_FSM_CONNECT)
+					ocm.leaveOpenSent()
 					continue
 				}
 				debuglog.Log(fsm.logger, "open message received on outgoing connection", slog.Any("remote", debuglog.Lazy(conn.RemoteAddr())))
+				ocm.handedOver.Store(true)
 				ch <- outgoingConn{
 					conn: conn,
 					open: fmsg.MsgData.(*bgp.BGPMessage),
@@ -528,6 +553,10 @@ func (ocm *outgoingConnManager) keepForIdle() bool {
 		// The manager has returned. If it returned after it sent a
 		// connection, the connection is in the channel now.
 		return len(ch) > 0
+	}
+	// A dialed connection may be the one the peer keeps.
+	if ocm.dialing.Load() {
+		return true
 	}
 	// Take the manager over like opensent() does, so that a manager that
 	// sent its OPEN is never stopped here.
@@ -1158,6 +1187,32 @@ type fsmHandler struct {
 	ctx           context.Context
 	ctxCancel     context.CancelFunc
 	callback      fsmCallback
+	// collided is set when OpenSent or OpenConfirm resolved a collision
+	// (RFC 4271 Section 6.8). When the connection that was kept fails too,
+	// both are gone, and loop() caps the next idle hold time at
+	// idle-hold-time-after-reset. Idle and Established clear it; Active
+	// keeps it, for the collision that opensent() resolves by going to
+	// Active. Only the handler goroutine uses it.
+	collided bool
+}
+
+// sendLoserNotification sends m on conn, the losing connection of a
+// collision, and closes it. It does not count m for the session, which
+// runs on the other connection.
+func (fsm *fsm) sendLoserNotification(conn net.Conn, m *bgp.BGPMessage) {
+	n := m.Body.(*bgp.BGPNotification)
+	remote := ""
+	if a := conn.RemoteAddr(); a != nil {
+		remote = a.String()
+	}
+	fsm.logger.Info("sent notification on the losing connection of a collision",
+		slog.String("Remote", remote),
+		slog.Int("Code", int(n.ErrorCode)),
+		slog.Int("Subcode", int(n.ErrorSubcode)))
+	b, _ := m.Serialize()
+	conn.SetWriteDeadline(time.Now().Add(time.Second))
+	_, _ = conn.Write(b)
+	conn.Close()
 }
 
 // nextIdleHoldTime returns the idle hold time of the Idle state that the
@@ -1271,15 +1326,22 @@ func (h *fsmHandler) idle(ctx context.Context) (bgp.FSMState, *fsmStateReason) {
 			}
 
 		case r := <-fsm.resetCh:
-			// ResetPeer. Like FRR, ignore it while the peer is
-			// administratively down.
+			// ResetPeer. Ignored while the peer is administratively
+			// down, as upstream does (95c43b00). FRR peer_clear skips
+			// only a peer whose instance is shut down too; for a peer
+			// with "neighbor shutdown" alone it resets v_start to 1,
+			// but the start timer does not run, so the next start
+			// waits 1 s either way.
 			if fsm.adminState.Load() == adminStateUp {
 				conf := fsm.pConf.ReadOnly()
 				fsm.idleHoldTime, fsm.idleHoldBackoff = nextIdleHoldTime(fsm.idleHoldBackoff, conf.Timers.Config.IdleHoldTimeAfterReset, bgp.BGP_FSM_IDLE, r.reason(nil))
-				// The reset shortens the running timer to the idle
-				// hold time after reset, counted from now, and never
-				// makes it longer: FRR does not restart the start timer
-				// of a peer in Idle on clear bgp.
+				// FRR peer_clear in Idle sets v_start to 1 and re-arms
+				// the start timer (bgp_stop, then bgp_timer_set), so the
+				// peer starts 1 s from the reset. The fork deliberately
+				// only shortens the running timer to the idle hold time
+				// after reset, counted from now, and never makes the wait
+				// longer. With BOOTy's IdleHoldTimeAfterReset of 1 s this
+				// differs from FRR only when less than 1 s remains.
 				d := time.Second * time.Duration(fsm.idleHoldTime)
 				if !idleHoldDeadline.IsZero() && time.Now().Add(d).Before(idleHoldDeadline) {
 					idleHoldTimer.Reset(d)
@@ -1311,8 +1373,9 @@ func (h *fsmHandler) idle(ctx context.Context) (bgp.FSMState, *fsmStateReason) {
 }
 
 // connectLoop connects to the peer after delay, and retries until it
-// succeeds or ctx is canceled.
-func (h *fsmHandler) connectLoop(ctx context.Context, delay time.Duration) net.Conn {
+// succeeds or ctx is canceled. dialing is set while a dial runs and when it
+// succeeded.
+func (h *fsmHandler) connectLoop(ctx context.Context, delay time.Duration, dialing *atomic.Bool) net.Conn {
 	fsm := h.fsm
 
 	retryInterval, addr, port, password, ttl, ttlMin, mss, localAddress, localPort, bindInterface, tos := func() (int, netip.Addr, int, string, uint8, uint8, uint16, string, int, string, uint8) {
@@ -1397,6 +1460,7 @@ func (h *fsmHandler) connectLoop(ctx context.Context, delay time.Duration) net.C
 					return netutils.DialerControl(fsm.logger, network, address, c, ttl, ttlMin, mss, password, bindInterface, tos, tcpAO)
 				},
 			}
+			dialing.Store(true)
 			conn, err := d.DialContext(ctx, "tcp", net.JoinHostPort(addr.String(), strconv.Itoa(port)))
 			select {
 			case <-ctx.Done():
@@ -1411,6 +1475,7 @@ func (h *fsmHandler) connectLoop(ctx context.Context, delay time.Duration) net.C
 			if err == nil {
 				return conn
 			} else {
+				dialing.Store(false)
 				debuglog.Log(fsm.logger, "failed to connect", slog.String("Error", err.Error()))
 			}
 		}
@@ -1421,7 +1486,10 @@ func (h *fsmHandler) connectLoop(ctx context.Context, delay time.Duration) net.C
 func (h *fsmHandler) active(ctx context.Context) (bgp.FSMState, *fsmStateReason) {
 	fsm := h.fsm
 
-	if fsm.outgoingConnMgr == nil || fsm.outgoingConnMgr.ctx.Err() != nil {
+	// A connection that the last manager left in outgoingConnCh is taken
+	// below; a new manager would open another one to the peer (with
+	// connect-at-once at once) only to be stopped when it is taken.
+	if (fsm.outgoingConnMgr == nil || fsm.outgoingConnMgr.ctx.Err() != nil) && len(fsm.outgoingConnCh) == 0 {
 		fsm.logger.Info("starting outgoing connection manager")
 		fsm.outgoingConnMgr = newOutGoingConnManager(ctx, fsm, firstConnectDelay(fsm.pConf.ReadOnly().Timers.Config.ConnectAtOnce))
 	}
@@ -1468,14 +1536,14 @@ func (h *fsmHandler) active(ctx context.Context) (bgp.FSMState, *fsmStateReason)
 				fsm.recvOpen = result.open
 				fsm.lock.Unlock()
 
-				// The manager that sent this connection has returned, but
-				// this function may have started a new one above, when it
-				// found the old one done. The session now uses our own
-				// connection, so another outgoing connection is not
-				// needed. openconfirm() relies on this: an outgoing
+				// The manager that sent this connection has returned, and
+				// no new one was started above while the connection was
+				// pending. The session now uses our own connection, so
+				// another outgoing connection is not needed; stop() makes
+				// sure of it. openconfirm() relies on this: an outgoing
 				// connection that it receives always collides with an
 				// incoming one.
-				fsm.outgoingConnMgr.stop(nil)
+				fsm.stopOutgoingConnMgr(nil)
 
 				return bgp.BGP_FSM_OPENCONFIRM, newfsmStateReason(fsmOpenMsgReceived, nil, nil)
 			}
@@ -1704,6 +1772,13 @@ func readAll(conn net.Conn, length int) ([]byte, error) {
 	}
 	return buf, nil
 }
+
+// collisionChoiceWait is how long OpenConfirm waits for the peer to choose
+// one of two colliding connections when GoBGP has the higher BGP
+// Identifier but sent its KEEPALIVE on the peer's connection already (see
+// openconfirm()). A peer sees both OPENs by then and chooses within
+// milliseconds.
+const collisionChoiceWait = 500 * time.Millisecond
 
 func getPathAttrFromBGPUpdate(m *bgp.BGPUpdate, typ bgp.BGPAttrType) bgp.PathAttributeInterface {
 	for _, a := range m.PathAttributes {
@@ -2025,12 +2100,28 @@ func (h *fsmHandler) opensent(ctx context.Context) (bgp.FSMState, *fsmStateReaso
 
 			if outConn, ok := fsm.tryReceiveOutgoingConn(); ok {
 				// collision detected
+				h.collided = true
 				if fsm.resolveCollision(m.Body.(*bgp.BGPOpen), fsm.conn, outConn.conn) {
 					fsm.conn = outConn.conn
 					fsm.lock.Lock()
 					fsm.recvOpen = outConn.open
 					fsm.lock.Unlock()
 				}
+			} else if ocm := fsm.outgoingConnMgr; ocm != nil && ocm.state.Load() == bgp.BGP_FSM_OPENSENT && !ocm.handedOver.Load() && fsm.isDominant(m.Body.(*bgp.BGPOpen)) {
+				// Our OPEN is out on our own connection, which Section
+				// 6.8 keeps, and the peer's OPEN there has not arrived
+				// yet. Like FRR (bgp_collision_detect also examines
+				// connections in OpenSent), close this one now, before
+				// our KEEPALIVE goes out on it. FRR stops a connection
+				// that it closed for a collision only with a queued
+				// event (bgp_write_notify), so a KEEPALIVE that is
+				// already there can still make it Established, and then
+				// it closes ours too. active() takes our connection when
+				// the peer's OPEN arrives on it.
+				h.collided = true
+				notif := bgp.NewBGPNotificationMessage(bgp.BGP_ERROR_CEASE, bgp.BGP_ERROR_SUB_CONNECTION_COLLISION_RESOLUTION, nil)
+				fsm.sendLoserNotification(fsm.conn, notif)
+				return bgp.BGP_FSM_ACTIVE, newfsmStateReason(fsmNotificationSent, notificationBody(notif), nil)
 			}
 
 			b, _ := bgp.NewBGPKeepAliveMessage().Serialize()
@@ -2040,8 +2131,11 @@ func (h *fsmHandler) opensent(ctx context.Context) (bgp.FSMState, *fsmStateReaso
 				return bgp.BGP_FSM_IDLE, newfsmStateReason(fsmWriteFailed, nil, nil)
 			}
 			// Stop trying to connect, unless the manager has moved to
-			// OpenSent to send its OPEN (see outgoingConnManager.run()).
-			if fsm.outgoingConnMgr.state.CompareAndSwap(bgp.BGP_FSM_CONNECT, bgp.BGP_FSM_IDLE) {
+			// OpenSent to send its OPEN (see outgoingConnManager.run())
+			// or has dialed already: the peer sees that connection too,
+			// and with the lower BGP Identifier keeps it and closes this
+			// one (RFC 4271 Section 6.8). Then the FSM takes it in Active.
+			if !fsm.outgoingConnMgr.dialing.Load() && fsm.outgoingConnMgr.state.CompareAndSwap(bgp.BGP_FSM_CONNECT, bgp.BGP_FSM_IDLE) {
 				fsm.outgoingConnMgr.stop(nil)
 			}
 
@@ -2057,6 +2151,7 @@ func (h *fsmHandler) opensent(ctx context.Context) (bgp.FSMState, *fsmStateReaso
 			// means outside of the protocol. We still use it, like FRR
 			// does: both connections are with the same peer, so its BGP
 			// Identifier is known. Resolve the collision now.
+			h.collided = true
 			open := result.open.Body.(*bgp.BGPOpen)
 			if !fsm.isDominant(open) {
 				// The incoming connection is kept: resolveCollision
@@ -2141,7 +2236,38 @@ func (h *fsmHandler) openconfirm(ctx context.Context) (bgp.FSMState, *fsmStateRe
 	recvChan := make(chan *fsmMsg, 1)
 	go h.recvMessage(ctx, fsm.conn, recvChan, reasonCh, wg)
 
+	// While a collision waits for the peer's choice (see the
+	// outgoingConnCh case below), pending is our own connection and
+	// pendingCh, pendingReasonCh and pendingWg belong to its recv
+	// goroutine. A nil channel blocks in select.
+	var (
+		pending         *outgoingConn
+		pendingCh       chan *fsmMsg
+		pendingReasonCh chan fsmStateReason
+		pendingWg       *sync.WaitGroup
+		choiceTimer     <-chan time.Time
+		// set while the KEEPALIVE on the incoming connection waits for
+		// the outcome of our own connection, on which the OPEN was sent
+		lostOpenSent <-chan struct{}
+		// the peer's KEEPALIVE arrived on the incoming connection
+		keepaliveRecv bool
+	)
+	// dropPending closes our own connection, which lost.
+	dropPending := func(m *bgp.BGPMessage) {
+		pending.conn.SetReadDeadline(time.Now())
+		pendingWg.Wait()
+		if m != nil {
+			fsm.sendLoserNotification(pending.conn, m)
+		} else {
+			pending.conn.Close()
+		}
+		pending, pendingCh, pendingReasonCh, choiceTimer = nil, nil, nil, nil
+	}
+
 	defer func() {
+		if pending != nil {
+			dropPending(bgp.NewBGPNotificationMessage(bgp.BGP_ERROR_CEASE, bgp.BGP_ERROR_SUB_CONNECTION_COLLISION_RESOLUTION, nil))
+		}
 		// for to stop the recv goroutine
 		fsm.conn.SetReadDeadline(time.Now())
 		wg.Wait()
@@ -2161,6 +2287,43 @@ func (h *fsmHandler) openconfirm(ctx context.Context) (bgp.FSMState, *fsmStateRe
 	}
 	holdTimer := newHoldTimer()
 
+	// takePending goes on with our own connection: the incoming one lost.
+	// m is sent on the incoming connection, or nil when the peer closed it.
+	takePending := func(m *bgp.BGPMessage) error {
+		fsm.conn.SetReadDeadline(time.Now())
+		wg.Wait()
+		if m != nil {
+			fsm.sendLoserNotification(fsm.conn, m)
+		} else {
+			fsm.conn.Close()
+		}
+		close(recvChan)
+
+		fsm.lock.Lock()
+		fsm.conn = pending.conn
+		fsm.recvOpen = pending.open
+		fsm.lock.Unlock()
+		recvChan, reasonCh, wg = pendingCh, pendingReasonCh, pendingWg
+		pending, pendingCh, pendingReasonCh, choiceTimer = nil, nil, nil, nil
+		keepaliveRecv = false
+
+		b, _ := bgp.NewBGPKeepAliveMessage().Serialize()
+		fsm.conn.SetWriteDeadline(time.Now().Add(time.Second))
+		if _, err := fsm.conn.Write(b); err != nil {
+			fsm.conn.Close()
+			fsm.logger.Warn("failed to send keepalive on outgoing connection", slog.String("Error", err.Error()))
+			return err
+		}
+		fsm.bgpMessageStateUpdate(bgp.BGP_MSG_KEEPALIVE, false)
+		// The old hold timer is not stopped. Its channel is no longer
+		// read, and the timer for hold time zero cannot be stopped.
+		holdTimer = newHoldTimer()
+		return nil
+	}
+	collisionCease := func() *bgp.BGPMessage {
+		return bgp.NewBGPNotificationMessage(bgp.BGP_ERROR_CEASE, bgp.BGP_ERROR_SUB_CONNECTION_COLLISION_RESOLUTION, nil)
+	}
+
 	for {
 		select {
 		case <-ctx.Done():
@@ -2178,40 +2341,70 @@ func (h *fsmHandler) openconfirm(ctx context.Context) (bgp.FSMState, *fsmStateRe
 			// says: "Upon receipt of an OPEN message, the local system
 			// MUST examine all of its connections that are in the
 			// OpenConfirm state."
-			if !fsm.resolveCollision(result.open.Body.(*bgp.BGPOpen), fsm.conn, result.conn) {
+			h.collided = true
+			if !fsm.isDominant(result.open.Body.(*bgp.BGPOpen)) {
+				// The incoming connection is kept, as the peer does.
+				debuglog.Log(fsm.logger, "collision detected: dominant on passive side, close the outgoing connection")
+				_ = fsm.sendNotification(result.conn, collisionCease())
 				continue
 			}
-			// resolveCollision closed the incoming connection. Its recv
-			// goroutine ends with a read error; drop what it reported.
-			wg.Wait()
-			select {
-			case <-recvChan:
-			default:
+			// We would keep our own connection (Section 6.8), but we sent
+			// our KEEPALIVE on the incoming one already: the peer may be
+			// Established there, and then it keeps that connection and
+			// closes ours ("a connection collision with an existing BGP
+			// connection that is in the Established state causes closing
+			// of the newly created connection"). Closing the incoming one
+			// now ended both, and the peer counted a second session (FRR
+			// leaf: two drops for one carrier fault). The peer, with the
+			// lower BGP Identifier, chooses: a NOTIFICATION or close on
+			// one connection, or its KEEPALIVE on ours. Follow it.
+			debuglog.Log(fsm.logger, "collision detected: dominant on active side, wait for the peer's choice")
+			lostOpenSent = nil
+			pending = &result
+			pendingCh = make(chan *fsmMsg, 1)
+			pendingReasonCh = make(chan fsmStateReason, 1)
+			pendingWg = &sync.WaitGroup{}
+			pendingWg.Add(1)
+			go h.recvMessage(ctx, pending.conn, pendingCh, pendingReasonCh, pendingWg)
+			// ponytail: fixed wait; a peer that chooses later than this
+			// gets the plain Section 6.8 resolution again.
+			choiceTimer = time.After(collisionChoiceWait)
+		case <-lostOpenSent:
+			// The peer closed our connection: it kept the incoming one.
+			return bgp.BGP_FSM_ESTABLISHED, newfsmStateReason(fsmOpenMsgNegotiated, nil, nil)
+		case <-choiceTimer:
+			if pending == nil {
+				// Our connection is still in OpenSent: go on with
+				// the incoming one, as before.
+				fsm.logger.Info("no choice from the peer in a collision, keeping the incoming connection",
+					slog.Duration("Waited", collisionChoiceWait))
+				return bgp.BGP_FSM_ESTABLISHED, newfsmStateReason(fsmOpenMsgNegotiated, nil, nil)
 			}
-			select {
-			case <-reasonCh:
-			default:
-			}
-
-			fsm.lock.Lock()
-			fsm.conn = result.conn
-			fsm.recvOpen = result.open
-			fsm.lock.Unlock()
-
-			b, _ := bgp.NewBGPKeepAliveMessage().Serialize()
-			fsm.conn.SetWriteDeadline(time.Now().Add(time.Second))
-			if _, err := fsm.conn.Write(b); err != nil {
-				fsm.conn.Close()
-				fsm.logger.Warn("failed to send keepalive on outgoing connection", slog.String("Error", err.Error()))
+			// The peer did not choose: resolve as Section 6.8 says.
+			fsm.logger.Info("no choice from the peer in a collision, closing the incoming connection",
+				slog.Duration("Waited", collisionChoiceWait))
+			if err := takePending(collisionCease()); err != nil {
 				return bgp.BGP_FSM_IDLE, newfsmStateReason(fsmWriteFailed, nil, nil)
 			}
-			fsm.bgpMessageStateUpdate(bgp.BGP_MSG_KEEPALIVE, false)
-
-			wg.Add(1)
-			go h.recvMessage(ctx, fsm.conn, recvChan, reasonCh, wg)
-			// The old hold timer is not stopped. Its channel is no longer
-			// read, and the timer for hold time zero cannot be stopped.
-			holdTimer = newHoldTimer()
+		case e := <-pendingCh:
+			// The peer's choice, on our own connection.
+			if m, ok := e.MsgData.(*bgp.BGPMessage); ok && m.Header.Type == bgp.BGP_MSG_KEEPALIVE {
+				// The peer answered our OPEN: it kept our connection.
+				if err := takePending(collisionCease()); err != nil {
+					return bgp.BGP_FSM_IDLE, newfsmStateReason(fsmWriteFailed, nil, nil)
+				}
+				return bgp.BGP_FSM_ESTABLISHED, newfsmStateReason(fsmOpenMsgNegotiated, nil, nil)
+			}
+			// It closed our connection (or sent garbage on it).
+			dropPending(nil)
+			if keepaliveRecv {
+				return bgp.BGP_FSM_ESTABLISHED, newfsmStateReason(fsmOpenMsgNegotiated, nil, nil)
+			}
+		case <-pendingReasonCh:
+			dropPending(nil)
+			if keepaliveRecv {
+				return bgp.BGP_FSM_ESTABLISHED, newfsmStateReason(fsmOpenMsgNegotiated, nil, nil)
+			}
 		case <-ticker.C:
 			m := bgp.NewBGPKeepAliveMessage()
 			b, _ := m.Serialize()
@@ -2222,10 +2415,44 @@ func (h *fsmHandler) openconfirm(ctx context.Context) (bgp.FSMState, *fsmStateRe
 			}
 			fsm.bgpMessageStateUpdate(m.Header.Type, false)
 		case e := <-recvChan:
+			if pending != nil {
+				if m, ok := e.MsgData.(*bgp.BGPMessage); ok && m.Header.Type == bgp.BGP_MSG_KEEPALIVE {
+					// Not a choice: the peer sends it for our OPEN
+					// also when it then closes this connection. The
+					// recv goroutine has ended; the rest of this
+					// connection is left for Established.
+					keepaliveRecv = true
+					continue
+				}
+				// The peer closed the incoming connection: it kept ours.
+				if err := takePending(nil); err != nil {
+					return bgp.BGP_FSM_IDLE, newfsmStateReason(fsmWriteFailed, nil, nil)
+				}
+				continue
+			}
 			switch m := e.MsgData.(type) {
 			case *bgp.BGPMessage:
 				switch m.Header.Type {
 				case bgp.BGP_MSG_KEEPALIVE:
+					if ocm := fsm.outgoingConnMgr; ocm != nil && fsm.isDominant(fsm.recvOpen.Body.(*bgp.BGPOpen)) {
+						// Drop a value of an earlier connection.
+						select {
+						case <-ocm.lostOpenSent:
+						default:
+						}
+						if len(fsm.outgoingConnCh) > 0 || ocm.state.Load() == bgp.BGP_FSM_OPENSENT && !ocm.handedOver.Load() {
+							// Our OPEN is out on our own connection
+							// too (its answer may be queued). The peer
+							// may keep that one when it gets the OPEN
+							// there and close this one (it sent this
+							// KEEPALIVE before): wait for its choice,
+							// as above.
+							keepaliveRecv = true
+							lostOpenSent = ocm.lostOpenSent
+							choiceTimer = time.After(collisionChoiceWait)
+							continue
+						}
+					}
 					return bgp.BGP_FSM_ESTABLISHED, newfsmStateReason(fsmOpenMsgNegotiated, nil, nil)
 				case bgp.BGP_MSG_NOTIFICATION:
 					// RFC 4271 8.2.2, OpenConfirm state: "If the local
@@ -2263,6 +2490,13 @@ func (h *fsmHandler) openconfirm(ctx context.Context) (bgp.FSMState, *fsmStateRe
 					slog.Any("Data", e.MsgData))
 			}
 		case err := <-reasonCh:
+			if pending != nil {
+				// The peer closed the incoming connection: it kept ours.
+				if err := takePending(nil); err != nil {
+					return bgp.BGP_FSM_IDLE, newfsmStateReason(fsmWriteFailed, nil, nil)
+				}
+				continue
+			}
 			fsm.conn.Close()
 			return bgp.BGP_FSM_IDLE, &err
 		case <-holdTimer.C:
@@ -2783,8 +3017,15 @@ func (h *fsmHandler) loop(ctx context.Context, wg *sync.WaitGroup, oldState bgp.
 			} else {
 				conf := fsm.pConf.ReadOnly()
 				fsm.idleHoldTime, fsm.idleHoldBackoff = nextIdleHoldTime(fsm.idleHoldBackoff, conf.Timers.Config.IdleHoldTimeAfterReset, oldState, reason)
+				if h.collided && (oldState == bgp.BGP_FSM_OPENSENT || oldState == bgp.BGP_FSM_OPENCONFIRM) {
+					// Both connections of a collision are gone: start
+					// again as after a reset, when that is shorter.
+					fsm.idleHoldTime = min(fsm.idleHoldTime, conf.Timers.Config.IdleHoldTimeAfterReset)
+				}
 			}
+			h.collided = false
 		case bgp.BGP_FSM_ESTABLISHED:
+			h.collided = false
 			fsm.idleHoldBackoff = idleHoldTimeInitial
 			// The manager may still run: it sent its OPEN before the
 			// incoming connection got the peer's OPEN, so opensent() did

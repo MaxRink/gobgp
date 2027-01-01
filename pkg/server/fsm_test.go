@@ -2400,9 +2400,9 @@ func TestFSMHandlerOpenconfirm_Collision(t *testing.T) {
 	}
 }
 
-// active() can start a new outgoing connection manager and then take the
-// connection that the previous manager left. The new manager must not keep
-// running: it would open another connection to the peer.
+// active() takes the connection that the previous manager left and starts
+// no new manager: it would open another connection to the peer. (Upstream
+// starts one and stops it; the fork does not start it.)
 func TestFSMHandlerActive_StopsManagerWithOutgoingConn(t *testing.T) {
 	m := NewMockConnection()
 	p, h := makePeerAndHandler(m)
@@ -2417,8 +2417,7 @@ func TestFSMHandlerActive_StopsManagerWithOutgoingConn(t *testing.T) {
 	state, _ := h.active(t.Context())
 	require.Equal(t, bgp.BGP_FSM_OPENCONFIRM, state)
 	require.Same(t, outgoing, p.fsm.conn)
-	require.NotNil(t, p.fsm.outgoingConnMgr)
-	require.Error(t, p.fsm.outgoingConnMgr.ctx.Err())
+	require.Nil(t, p.fsm.outgoingConnMgr, "a new manager was started")
 }
 
 // In OpenSent on the incoming connection, the peer's OPEN arrives on our own
@@ -3258,7 +3257,7 @@ func TestConnectLoopWaitsInOpenConfirm(t *testing.T) {
 	p.fsm.state.Store(bgp.BGP_FSM_OPENCONFIRM)
 
 	done := make(chan net.Conn, 1)
-	go func() { done <- h.connectLoop(t.Context(), 0) }()
+	go func() { done <- h.connectLoop(t.Context(), 0, new(atomic.Bool)) }()
 	select {
 	case c := <-accepted:
 		c.Close()
@@ -3344,4 +3343,143 @@ func TestCapabilitiesPathsLimit(t *testing.T) {
 	require.Equal(t, []*bgp.CapPathsLimitTuple{{Family: bgp.RF_IPv4_UC, Limit: 0}}, limits(afs))
 	require.Nil(t, limits(afs[1:]), "ADD-PATH send only")
 	require.Nil(t, limits(afs[2:]), "no ADD-PATH")
+}
+
+func collisionHandler(t *testing.T, localID string) (*peer, *fsmHandler, *MockConnection) {
+	t.Helper()
+	in := NewMockConnection()
+	p, h := makePeerAndHandler(in)
+	t.Cleanup(func() { cleanPeerAndHandler(p, h) })
+	p.fsm.gConf.Config.RouterId = netip.MustParseAddr(localID)
+	p.fsm.lock.Lock()
+	conf := p.fsm.pConf.ReadCopy()
+	conf.Timers.State.KeepaliveInterval = 30
+	conf.Timers.State.NegotiatedHoldTime = 90
+	p.fsm.pConf.Update(&conf)
+	p.fsm.lock.Unlock()
+	return p, h, in
+}
+
+func openFrom(t *testing.T, id string) *bgp.BGPMessage {
+	t.Helper()
+	m, err := bgp.NewBGPOpenMessage(65002, 90, netip.MustParseAddr(id), nil)
+	require.NoError(t, err)
+	return m
+}
+
+// The peer's OPEN arrives on the incoming connection while the outgoing
+// connection is dialed already. The peer may see the dialed connection and,
+// with the lower BGP Identifier, keep it and close the incoming one (RFC
+// 4271 Section 6.8). OpenSent must not stop the manager, and when the
+// incoming connection then fails, the FSM leaves Idle at once to take the
+// outgoing one.
+func TestFSMHandlerOpensent_DialedOutgoingConnKeptForCollision(t *testing.T) {
+	p, h, in := collisionHandler(t, "10.0.0.9")
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	ocm := &outgoingConnManager{ctx: ctx, cancel: cancel, fsm: p.fsm}
+	ocm.state.Store(bgp.BGP_FSM_CONNECT)
+	ocm.dialing.Store(true)
+	p.fsm.outgoingConnMgr = ocm
+	go in.PushBgpMessage(openFrom(t, "10.0.0.1"))
+
+	state, _ := h.opensent(t.Context())
+	require.Equal(t, bgp.BGP_FSM_OPENCONFIRM, state)
+	require.NoError(t, ocm.ctx.Err(), "the dialed outgoing connection was stopped")
+	require.True(t, ocm.keepForIdle(), "Idle stops the dialed outgoing connection")
+
+	// A manager that only waits to dial is stopped, as before: there is no
+	// other connection.
+	p2, h2, in2 := collisionHandler(t, "10.0.0.9")
+	ctx2, cancel2 := context.WithCancel(t.Context())
+	defer cancel2()
+	waiting := &outgoingConnManager{ctx: ctx2, cancel: cancel2, fsm: p2.fsm}
+	waiting.state.Store(bgp.BGP_FSM_CONNECT)
+	p2.fsm.outgoingConnMgr = waiting
+	go in2.PushBgpMessage(openFrom(t, "10.0.0.1"))
+	state, _ = h2.opensent(t.Context())
+	require.Equal(t, bgp.BGP_FSM_OPENCONFIRM, state)
+	require.Error(t, waiting.ctx.Err(), "the waiting manager was not stopped")
+}
+
+func connectHandler(t *testing.T, port int) (*peer, *fsmHandler) {
+	t.Helper()
+	p, h := makePeerAndHandler(NewMockConnection())
+	t.Cleanup(func() { cleanPeerAndHandler(p, h) })
+	p.fsm.lock.Lock()
+	conf := p.fsm.pConf.ReadCopy()
+	conf.State.NeighborAddress = netip.MustParseAddr("127.0.0.1")
+	conf.Transport.Config.RemotePort = uint16(port)
+	conf.Transport.Config.LocalAddress = netip.MustParseAddr("127.0.0.1")
+	p.fsm.pConf.Update(&conf)
+	p.fsm.lock.Unlock()
+	return p, h
+}
+
+func acceptOnce(t *testing.T) (port int, accepted <-chan net.Conn) {
+	t.Helper()
+	l, err := (&net.ListenConfig{}).Listen(t.Context(), "tcp4", "127.0.0.1:0")
+	require.NoError(t, err)
+	ch := make(chan net.Conn, 1)
+	go func() {
+		c, err := l.Accept()
+		if err == nil {
+			ch <- c
+		}
+	}()
+	t.Cleanup(func() {
+		l.Close()
+		select {
+		case c := <-ch:
+			c.Close()
+		default:
+		}
+	})
+	return l.Addr().(*net.TCPAddr).Port, ch
+}
+
+// A dial that succeeded leaves the dialing mark set.
+func TestConnectLoopMarksDialed(t *testing.T) {
+	port, _ := acceptOnce(t)
+	_, h := connectHandler(t, port)
+	var dialing atomic.Bool
+	conn := h.connectLoop(t.Context(), 0, &dialing)
+	require.NotNil(t, conn)
+	t.Cleanup(func() { conn.Close() })
+	require.True(t, dialing.Load(), "a dialed connection is not marked")
+}
+
+// The outgoing connection manager keeps running in OpenConfirm when its
+// dial fails; it ends only when it is stopped.
+func TestOutgoingConnManagerKeepsRunningInOpenConfirm(t *testing.T) {
+	l, err := (&net.ListenConfig{}).Listen(t.Context(), "tcp4", "127.0.0.1:0")
+	require.NoError(t, err)
+	port := l.Addr().(*net.TCPAddr).Port
+	require.NoError(t, l.Close()) // the dial is refused
+	p, _ := connectHandler(t, port)
+	p.fsm.state.Store(bgp.BGP_FSM_OPENCONFIRM)
+	ocm := newOutGoingConnManager(t.Context(), p.fsm, 0)
+	t.Cleanup(func() { ocm.stop(nil) })
+	time.Sleep(500 * time.Millisecond)
+	require.NoError(t, ocm.ctx.Err(), "the outgoing connection manager ended")
+}
+
+// active() takes a connection that the last manager left in
+// outgoingConnCh and starts no new manager: a new one would open another
+// connection to the peer, with connect-at-once at once.
+func TestFSMHandlerActive_PendingOutgoingConnNoNewManager(t *testing.T) {
+	p, h, _ := collisionHandler(t, "10.0.0.9")
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel() // the manager returned after it handed over the connection
+	done := &outgoingConnManager{ctx: ctx, cancel: cancel, fsm: p.fsm}
+	p.fsm.outgoingConnMgr = done
+	out := NewMockConnection()
+	t.Cleanup(func() { out.Close() })
+	p.fsm.outgoingConnCh <- outgoingConn{conn: out, open: openFrom(t, "10.0.0.1")}
+
+	state, _ := h.active(t.Context())
+
+	require.Equal(t, bgp.BGP_FSM_OPENCONFIRM, state)
+	require.Same(t, done, p.fsm.outgoingConnMgr)
+	require.Same(t, out, p.fsm.conn.(*MockConnection))
 }
