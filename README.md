@@ -71,3 +71,30 @@ code contributing.
 GoBGP is licensed under the Apache License, Version 2.0. See
 [LICENSE](https://github.com/osrg/gobgp/blob/master/LICENSE) for the full
 license text.
+
+## Fork branch booty/v4.13
+
+This branch is the upstream release v4.13.0 with the patches that
+[BOOTy](https://github.com/telekom/BOOTy) needs and no upstream release has,
+one commit per patch. Its tags are `v4.13.0-booty.N`. The tags
+`v4.11.0-booty.N`, `v4.10.0-booty.N` and older ones stay as they are.
+
+| Patch | Upstream |
+| ----- | -------- |
+| Enhanced Route Refresh (RFC 7313), with a bound on the stale routes of a BoRR without an EoRR | osrg/gobgp#3868, open |
+| Paths-Limit capability (draft-abraitis-idr-addpath-paths-limit) | osrg/gobgp#3858, closed until the draft is a working group document or an RFC |
+| `timers` option `connect-at-once`, off by default | osrg/gobgp#3902, open |
+| The losing incoming connection of a collision is closed when its OPEN arrives | osrg/gobgp#3877, open |
+| `ResetPeerRequest.bfd_down` (Cease/BFD Down for an application with its own BFD) | osrg/gobgp#3901, closed; part of the v5 redesign in osrg/gobgp#3909 |
+| Idle hold backoff and reset in Idle like FRR 10 | osrg/gobgp#3875, open, covers a part |
+| One connection is kept in every connection collision | not proposed |
+| Graceful restart routes stay over an administrative shutdown | osrg/gobgp#3897, open issue |
+
+Dropped with this base, because a release has them: the EVPN ARP/ND
+extended community (osrg/gobgp#3857), BFD listeners per bind interface
+(osrg/gobgp#3874), RD and RT range checks (osrg/gobgp#3878), a connection
+with an idle hold time of 0 (osrg/gobgp#3880), no dial in OpenConfirm
+(osrg/gobgp#3900) and no session end for an LLGR tuple with a stale time of
+0 (osrg/gobgp#3899). The last one replaces the fork's own check of the
+forwarding state bit in the OPEN of a new connection, which RFC 4724
+Section 5 and FRR do not have.
