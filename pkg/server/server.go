@@ -2270,24 +2270,6 @@ func (s *BgpServer) grSessionEstablished(peer *peer, n gr.Negotiated) {
 	s.runGRActions(peer, a)
 }
 
-// grAbort gives up the graceful restart of a peer that is disabled with no
-// session. Its routes are removed.
-func (s *BgpServer) grAbort(peer *peer) {
-	if peer.State() == bgp.BGP_FSM_ESTABLISHED {
-		// The session ends, not as a graceful restart.
-		return
-	}
-	peer.grMu.Lock()
-	if !peer.grHelper.Restarting() {
-		peer.grMu.Unlock()
-		return
-	}
-	a := peer.grHelper.Abort()
-	peer.grMu.Unlock()
-	s.runGRActions(peer, a)
-	s.dropAdjRIBIn(peer, peer.configuredRFlist())
-}
-
 // restartEvent passes an event of our own graceful restart to restart and
 // runs the actions that come back. When the event ends the restart, the
 // LocalRestarting state of every peer is cleared.
@@ -5298,7 +5280,12 @@ func (s *BgpServer) setAdminState(addr, communication string, state adminState) 
 			f(&adminStateOperation{adminStateUp, nil}, "adminStateUp requested")
 		case adminStateDown:
 			f(&adminStateOperation{adminStateDown, newAdministrativeCommunication(communication)}, "adminStateDown requested")
-			s.grAbort(peer)
+			// BOOTy keeps the peer (and its graceful restart state) while
+			// the carrier of its interface is down: an administrative
+			// shutdown must not drop the stale routes of a restarting
+			// peer. FRR keeps them in NSF wait across interface down and
+			// up too (bgp_stop in bgp_fsm.c). The restart timer still
+			// removes them when it expires.
 		case adminStatePfxCt:
 			f(&adminStateOperation{adminStatePfxCt, nil}, "adminStatePfxCt requested")
 		}
