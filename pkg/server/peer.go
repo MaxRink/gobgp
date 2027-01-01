@@ -746,10 +746,18 @@ func (peer *peer) sendNotification(msg *bgp.BGPMessage) {
 	nonblockSendChannel(peer.fsm.notification, msg)
 }
 
-// reset passes ResetPeer to the FSM. A reset that is not handled yet makes
-// a new one unnecessary, so the new one is dropped.
-func (peer *peer) reset(communication []byte) {
-	nonblockSendChannel(peer.fsm.resetCh, communication)
+// reset passes ResetPeer to the FSM. A reset that the FSM has not taken
+// yet is merged into the new one: the latest communication is sent, and
+// bfd_down stays set if either reset had it, so a BFD reset is never
+// downgraded to Cease/Administrative Reset. Only the server goroutine sends
+// on resetCh, so the send after the drain does not block.
+func (peer *peer) reset(r peerReset) {
+	select {
+	case old := <-peer.fsm.resetCh:
+		r.bfdDown = r.bfdDown || old.bfdDown
+	default:
+	}
+	peer.fsm.resetCh <- r
 }
 
 // needs to be called under fsm.lock

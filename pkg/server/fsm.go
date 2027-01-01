@@ -106,6 +106,8 @@ type fsmStateReason struct {
 	Type            fsmStateReasonType
 	BGPNotification *bgp.BGPNotification
 	Data            []byte
+	// bfdDown is set for fsmAdminReset from a ResetPeer with bfd_down.
+	bfdDown bool
 }
 
 func newfsmStateReason(typ fsmStateReasonType, notif *bgp.BGPNotification, data []byte) *fsmStateReason {
@@ -460,6 +462,31 @@ func adminResetNotification(communication []byte) *bgp.BGPMessage {
 	return bgp.NewBGPNotificationMessage(bgp.BGP_ERROR_CEASE, bgp.BGP_ERROR_SUB_ADMINISTRATIVE_RESET, communication)
 }
 
+// peerReset is a ResetPeer for the FSM.
+type peerReset struct {
+	communication []byte
+	// bfdDown is ResetPeerRequest.BfdDown: the reset is for a BFD failure
+	// that an application with its own BFD detected. It sends Cease/BFD
+	// Down (RFC 9384) instead of Cease/Administrative Reset.
+	bfdDown bool
+}
+
+// notification returns the NOTIFICATION that the reset sends.
+func (r peerReset) notification() *bgp.BGPMessage {
+	if r.bfdDown {
+		return bgp.NewBGPNotificationMessage(bgp.BGP_ERROR_CEASE, bgp.BGP_ERROR_SUB_BFD_DOWN, nil)
+	}
+	return adminResetNotification(r.communication)
+}
+
+// reason returns the state change reason of the reset. sent is the
+// NOTIFICATION sent to the peer, or nil.
+func (r peerReset) reason(sent *bgp.BGPMessage) *fsmStateReason {
+	reason := newfsmStateReason(fsmAdminReset, notificationBody(sent), nil)
+	reason.bfdDown = r.bfdDown
+	return reason
+}
+
 // stopOutgoingConnMgr stops the outgoing connection manager, if any. A
 // connection on which it sent its OPEN is closed with notif.
 func (fsm *fsm) stopOutgoingConnMgr(notif *bgp.BGPMessage) {
@@ -586,7 +613,7 @@ type fsm struct {
 	outgoingCh               *channels.InfiniteChannel
 	notification             chan *bgp.BGPMessage
 	deconfiguredNotification chan *bgp.BGPMessage
-	resetCh                  chan []byte // ResetPeer, with the communication
+	resetCh                  chan peerReset // ResetPeer
 	connCh                   chan net.Conn
 	adminState               adminStateRaw
 	adminStateCh             chan adminStateOperation
@@ -808,7 +835,7 @@ func newFSM(gConf *oc.Global, pConf *oc.Neighbor, state bgp.FSMState, logger *sl
 		capMap:                   make(map[bgp.BGPCapabilityCode][]bgp.ParameterCapabilityInterface),
 		notification:             make(chan *bgp.BGPMessage, 1),
 		deconfiguredNotification: make(chan *bgp.BGPMessage, 1),
-		resetCh:                  make(chan []byte, 1),
+		resetCh:                  make(chan peerReset, 1),
 		outgoingConnCh:           make(chan outgoingConn, 1),
 		logger:                   logger,
 	}
@@ -1383,11 +1410,11 @@ func (h *fsmHandler) active(ctx context.Context) (bgp.FSMState, *fsmStateReason)
 
 				return bgp.BGP_FSM_OPENCONFIRM, newfsmStateReason(fsmOpenMsgReceived, nil, nil)
 			}
-		case communication := <-fsm.resetCh:
+		case r := <-fsm.resetCh:
 			// ResetPeer. There is no connection to send the
 			// NOTIFICATION on, except the one of the manager.
-			fsm.stopOutgoingConnMgr(adminResetNotification(communication))
-			return bgp.BGP_FSM_IDLE, newfsmStateReason(fsmAdminReset, nil, nil)
+			fsm.stopOutgoingConnMgr(r.notification())
+			return bgp.BGP_FSM_IDLE, r.reason(nil)
 		case stateOp := <-fsm.adminStateCh:
 			err := h.changeadminState(stateOp.State)
 			if err == nil {
@@ -1997,11 +2024,11 @@ func (h *fsmHandler) opensent(ctx context.Context) (bgp.FSMState, *fsmStateReaso
 			m := bgp.NewBGPNotificationMessage(bgp.BGP_ERROR_HOLD_TIMER_EXPIRED, 0, nil)
 			_ = fsm.sendNotification(fsm.conn, m)
 			return bgp.BGP_FSM_IDLE, newfsmStateReason(fsmHoldTimerExpired, notificationBody(m), nil)
-		case communication := <-fsm.resetCh:
-			m := adminResetNotification(communication)
+		case r := <-fsm.resetCh:
+			m := r.notification()
 			_ = fsm.sendNotification(fsm.conn, m)
 			fsm.stopOutgoingConnMgr(m)
-			return bgp.BGP_FSM_IDLE, newfsmStateReason(fsmAdminReset, notificationBody(m), nil)
+			return bgp.BGP_FSM_IDLE, r.reason(m)
 		case stateOp := <-fsm.adminStateCh:
 			err := h.changeadminState(stateOp.State)
 			if err == nil {
@@ -2166,11 +2193,11 @@ func (h *fsmHandler) openconfirm(ctx context.Context) (bgp.FSMState, *fsmStateRe
 			m := bgp.NewBGPNotificationMessage(bgp.BGP_ERROR_HOLD_TIMER_EXPIRED, 0, nil)
 			_ = fsm.sendNotification(fsm.conn, m)
 			return bgp.BGP_FSM_IDLE, newfsmStateReason(fsmHoldTimerExpired, notificationBody(m), nil)
-		case communication := <-fsm.resetCh:
-			m := adminResetNotification(communication)
+		case r := <-fsm.resetCh:
+			m := r.notification()
 			_ = fsm.sendNotification(fsm.conn, m)
 			fsm.stopOutgoingConnMgr(m)
-			return bgp.BGP_FSM_IDLE, newfsmStateReason(fsmAdminReset, notificationBody(m), nil)
+			return bgp.BGP_FSM_IDLE, r.reason(m)
 		case stateOp := <-fsm.adminStateCh:
 			err := h.changeadminState(stateOp.State)
 			if err == nil {
@@ -2595,9 +2622,9 @@ func (h *fsmHandler) established(ctx context.Context) (bgp.FSMState, *fsmStateRe
 			if conf.Timers.State.NegotiatedHoldTime != 0 {
 				holdTimer.Reset(time.Second * time.Duration(conf.Timers.State.NegotiatedHoldTime))
 			}
-		case communication := <-fsm.resetCh:
-			m, _ := fsm.sendEstablishedNotification(adminResetNotification(communication))
-			return bgp.BGP_FSM_IDLE, newfsmStateReason(fsmAdminReset, notificationBody(m), nil)
+		case r := <-fsm.resetCh:
+			m, _ := fsm.sendEstablishedNotification(r.notification())
+			return bgp.BGP_FSM_IDLE, r.reason(m)
 		case stateOp := <-fsm.adminStateCh:
 			err := h.changeadminState(stateOp.State)
 			if err == nil {
