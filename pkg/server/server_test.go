@@ -8066,3 +8066,63 @@ func TestResetPeerBfdDown(t *testing.T) {
 		})
 	}
 }
+
+// A reset that arrives while an enabled peer waits a backed-off idle hold
+// time shortens the running idle hold timer to IdleHoldTimeAfterReset,
+// counted from the reset. It never makes it longer.
+// https://github.com/osrg/gobgp/issues/3740
+func TestResetPeerShortensRunningIdleHoldTimer(t *testing.T) {
+	const (
+		asn      = 65001
+		peerAddr = "10.0.0.1"
+	)
+	for _, tt := range []struct {
+		name       string
+		afterReset float64
+		min, max   time.Duration
+	}{
+		{"after reset 1 s", 1, 500 * time.Millisecond, 2 * time.Second},
+		// 30 s is longer than the rest of the 4 s: the timer is kept
+		{"after reset 30 s", 30, 2500 * time.Millisecond, 6 * time.Second},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			s, peer := startServerWithPassivePeer(t, asn, peerAddr, func(n *oc.Neighbor) {
+				n.Timers.Config.IdleHoldTimeAfterReset = tt.afterReset
+			})
+			ctx := context.Background()
+			m := establishSession(t, s, peer, asn, peerAddr)
+			notification := bgp.NewBGPNotificationMessage(bgp.BGP_ERROR_CEASE, bgp.BGP_ERROR_SUB_OTHER_CONFIGURATION_CHANGE, nil)
+
+			// A NOTIFICATION from the peer ends the session (idle hold
+			// time 2 s), another one in OpenConfirm ends the next
+			// connection (4 s, FRR bgp_stop_with_error).
+			w := newPeerStateWaiter(s, api.PeerState_SESSION_STATE_IDLE)
+			m.PushBgpMessage(notification)
+			w.Wait(t, 10*time.Second)
+			waitPeerState(t, s, api.PeerState_SESSION_STATE_ACTIVE, 10*time.Second)
+
+			m2 := NewMockConnection()
+			m2.SetRemoteAddr(peerAddr)
+			t.Cleanup(func() { m2.Close() })
+			w = newPeerStateWaiter(s, api.PeerState_SESSION_STATE_OPENCONFIRM)
+			peer.fsm.connCh <- m2
+			open, err := bgp.NewBGPOpenMessage(uint16(asn), 90, netip.MustParseAddr(peerAddr),
+				[]bgp.OptionParameterInterface{bgp.NewOptionParameterCapability([]bgp.ParameterCapabilityInterface{bgp.NewCapMultiProtocol(bgp.RF_IPv4_UC)})})
+			require.NoError(t, err)
+			go m2.PushBgpMessage(open)
+			w.Wait(t, 10*time.Second)
+			w = newPeerStateWaiter(s, api.PeerState_SESSION_STATE_IDLE)
+			go m2.PushBgpMessage(notification)
+			w.Wait(t, 10*time.Second)
+
+			w = newPeerStateWaiter(s, api.PeerState_SESSION_STATE_ACTIVE)
+			time.Sleep(500 * time.Millisecond)
+			start := time.Now()
+			require.NoError(t, s.ResetPeer(ctx, &api.ResetPeerRequest{Address: peerAddr, BfdDown: true}))
+			w.Wait(t, 40*time.Second)
+			took := time.Since(start)
+			require.Less(t, took, tt.max)
+			require.Greater(t, took, tt.min)
+		})
+	}
+}
